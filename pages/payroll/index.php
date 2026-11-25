@@ -5,11 +5,13 @@ require_once __DIR__ . '/../../includes/attendance_overtime_helper.php';
 require_once __DIR__ . '/../../includes/payroll_period_helper.php';
 require_once __DIR__ . '/../../includes/payroll_additions_helper.php';
 require_once __DIR__ . '/../../includes/payroll_loan_helper.php';
+require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
 
 attendance_ensure_extended_schema($pdo);
 payroll_ensure_fractional_attendance_days($pdo);
 payroll_ensure_additions_schema($pdo);
 payroll_ensure_loan_policy_schema($pdo);
+payroll_ensure_freshness_schema($pdo);
 
 $pageTitle = 'Payroll - Nukari';
 
@@ -592,6 +594,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'gener
                     ':id' => $existing['id']
                 ]);
 
+                payroll_clear_recalculation_flag($pdo, (int)$existing['id']);
+
                 sync_loan_payments_to_payroll($pdo, $employee['id'], $month, (int)$existing['id']);
                 if (function_exists('payroll_sync_project_allocations')) {
                     payroll_sync_project_allocations($pdo, (int)$existing['id'], (int)$employee['id'], $calc['project_allocations'] ?? []);
@@ -722,6 +726,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'gener
                 ]);
 
                 $newPayrollId = (int)$pdo->lastInsertId();
+                payroll_clear_recalculation_flag($pdo, $newPayrollId);
                 sync_loan_payments_to_payroll($pdo, $employee['id'], $month, $newPayrollId);
                 if (function_exists('payroll_sync_project_allocations')) {
                     payroll_sync_project_allocations($pdo, $newPayrollId, (int)$employee['id'], $calc['project_allocations'] ?? []);
@@ -821,6 +826,7 @@ $summary = [
     'net_salary' => 0,
     'paid' => 0,
     'draft' => 0,
+    'needs_recalculation' => 0,
     'paid_leave_days' => 0,
     'unpaid_leave_days' => 0
 ];
@@ -841,6 +847,9 @@ foreach ($payrolls as $row) {
         $summary['paid']++;
     } else {
         $summary['draft']++;
+    }
+    if (!empty($row['needs_recalculation'])) {
+        $summary['needs_recalculation']++;
     }
 }
 
@@ -892,6 +901,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
     <?php if ($success): ?>
         <div class="alert alert-success rounded-3">
             <?= htmlspecialchars($success); ?>
+        </div>
+    <?php endif; ?>
+
+    <?php if ($summary['needs_recalculation'] > 0): ?>
+        <div class="alert alert-warning rounded-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <div>
+                <strong><?= (int)$summary['needs_recalculation']; ?> payroll Draft perlu dihitung ulang.</strong>
+                Absensi berubah setelah snapshot payroll terakhir. Pembayaran diblokir sampai Generate/Recalculate dijalankan.
+            </div>
+            <span class="badge text-bg-warning rounded-pill">Perlu Recalculate</span>
         </div>
     <?php endif; ?>
 
@@ -1193,6 +1212,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <td>
                                     <?php if ($row['status'] === 'paid'): ?>
                                         <span class="badge rounded-pill badge-soft-green">Paid</span>
+                                    <?php elseif (!empty($row['needs_recalculation'])): ?>
+                                        <span class="badge rounded-pill text-bg-warning">Perlu Recalculate</span>
+                                        <?php if (!empty($row['attendance_changed_at'])): ?>
+                                            <small class="text-muted d-block mt-1"><?= date('d M Y H:i', strtotime($row['attendance_changed_at'])); ?></small>
+                                        <?php endif; ?>
                                     <?php else: ?>
                                         <span class="badge rounded-pill badge-soft-orange">Draft</span>
                                     <?php endif; ?>
@@ -1212,11 +1236,15 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             Slip
                                         </a>
 
-                                        <?php if ($row['status'] !== 'paid'): ?>
+                                        <?php if ($row['status'] !== 'paid' && empty($row['needs_recalculation'])): ?>
                                             <a href="<?= base_url('pages/payroll/pay.php?id=' . $row['id']); ?>"
                                                 class="btn btn-sm btn-success">
                                                 Paid
                                             </a>
+                                        <?php elseif ($row['status'] !== 'paid'): ?>
+                                            <button type="button" class="btn btn-sm btn-secondary" disabled title="Generate/Recalculate payroll terlebih dahulu">
+                                                Paid
+                                            </button>
                                         <?php endif; ?>
                                     </div>
                                 </td>

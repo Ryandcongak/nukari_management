@@ -2,8 +2,10 @@
 require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/helpers.php';
 require_once __DIR__ . '/../../includes/activity_log.php';
+require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
 
 attendance_ensure_extended_schema($pdo);
+payroll_ensure_freshness_schema($pdo);
 
 $pageTitle = 'Data Absensi - Nukari';
 
@@ -32,8 +34,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('Tarif lembur per jam harus lebih dari nol.');
             }
 
+            $pdo->beginTransaction();
             $placeholders = implode(',', array_fill(0, count($attendanceIds), '?'));
-            $selectedStmt = $pdo->prepare("SELECT a.id,a.employee_id,a.attendance_date,a.overtime_minutes,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.id IN ($placeholders) ORDER BY a.attendance_date");
+            $selectedStmt = $pdo->prepare("SELECT a.id,a.employee_id,a.attendance_date,a.overtime_minutes,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.id IN ($placeholders) ORDER BY a.attendance_date FOR UPDATE");
             $selectedStmt->execute($attendanceIds);
             $selectedRows = $selectedStmt->fetchAll(PDO::FETCH_ASSOC);
             if (count($selectedRows) !== count($attendanceIds)) {
@@ -50,13 +53,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            $lockedStmt = $pdo->prepare("SELECT COUNT(*) FROM payrolls p WHERE p.employee_id=? AND (p.status='paid' OR COALESCE(p.is_locked,0)=1) AND EXISTS (SELECT 1 FROM attendances a WHERE a.id IN ($placeholders) AND a.attendance_date BETWEEN p.period_start AND p.period_end)");
-            $lockedStmt->execute(array_merge([(int)$employeeIds[0]], $attendanceIds));
-            if ((int)$lockedStmt->fetchColumn() > 0) {
-                throw new RuntimeException('Tarif tidak dapat diubah karena salah satu tanggal sudah masuk payroll yang dibayar atau dikunci.');
-            }
+            $selectedDates = array_column($selectedRows, 'attendance_date');
+            payroll_assert_attendance_range_editable(
+                $pdo,
+                [(int)$employeeIds[0]],
+                min($selectedDates),
+                max($selectedDates),
+                'diubah tarif lemburnya'
+            );
 
-            $pdo->beginTransaction();
             try {
                 $update = $pdo->prepare("UPDATE attendances SET overtime_method='hourly',overtime_rate=:rate,overtime_amount=:amount,updated_at=NOW() WHERE id=:id");
                 $totalAmount = 0.0;
@@ -65,6 +70,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $update->execute([':rate'=>$overtimeRate, ':amount'=>$amount, ':id'=>(int)$selectedRow['id']]);
                     $totalAmount += $amount;
                 }
+                payroll_mark_attendance_range_changed(
+                    $pdo,
+                    [(int)$employeeIds[0]],
+                    min($selectedDates),
+                    max($selectedDates),
+                    'Tarif lembur absensi diperbarui; payroll perlu dihitung ulang.'
+                );
                 log_activity($pdo,'Absensi','UPDATE','Mengatur tarif lembur per jam '.$selectedRows[0]['full_name'].' untuk '.count($selectedRows).' tanggal menjadi '.rupiah($overtimeRate).' per jam; total '.rupiah($totalAmount),null,'attendances');
                 $pdo->commit();
             } catch (Throwable $e) {
@@ -132,21 +144,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $searchParams = [':name'=>$term, ':code'=>$term, ':fingerprint'=>$term, ':department'=>$term];
             }
 
-            $payrollCheck = $pdo->prepare("
-                SELECT COUNT(*)
+            $pdo->beginTransaction();
+            $affectedStmt = $pdo->prepare("
+                SELECT a.id, a.employee_id
                 FROM attendances a
                 JOIN employees e ON e.id = a.employee_id
-                JOIN payrolls p ON p.employee_id = a.employee_id
-                    AND a.attendance_date BETWEEN p.period_start AND p.period_end
                 WHERE a.attendance_date BETWEEN :filter_from AND :filter_to{$searchSql}
+                FOR UPDATE
             ");
-            $payrollCheck->execute(array_merge([':filter_from'=>$deleteFrom, ':filter_to'=>$deleteTo], $searchParams));
-            if ((int)$payrollCheck->fetchColumn() > 0) {
-                throw new RuntimeException('Penghapusan dibatalkan karena sebagian absensi sudah digunakan pada payroll. Hapus atau sesuaikan payroll terkait terlebih dahulu.');
-            }
+            $affectedStmt->execute(array_merge([':filter_from'=>$deleteFrom, ':filter_to'=>$deleteTo], $searchParams));
+            $affectedEmployeeIds = array_values(array_unique(array_map('intval', array_column($affectedStmt->fetchAll(PDO::FETCH_ASSOC), 'employee_id'))));
+            payroll_assert_attendance_range_editable(
+                $pdo,
+                $affectedEmployeeIds,
+                $deleteFrom,
+                $deleteTo,
+                'dihapus'
+            );
 
-            $pdo->beginTransaction();
             try {
+                payroll_mark_attendance_range_changed(
+                    $pdo,
+                    $affectedEmployeeIds,
+                    $deleteFrom,
+                    $deleteTo,
+                    'Data absensi dihapus; payroll perlu dihitung ulang.'
+                );
                 $delete = $pdo->prepare("
                     DELETE a FROM attendances a
                     JOIN employees e ON e.id = a.employee_id
@@ -160,49 +183,69 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
-            $_SESSION['attendance_success']=$deletedCount.' data absensi berhasil dihapus tanpa mengubah data payroll.';
+            $_SESSION['attendance_success']=$deletedCount.' data absensi berhasil dihapus. Payroll Draft terkait ditandai perlu dihitung ulang.';
             redirect('pages/attendances/index.php?from='.$deleteFrom.'&to='.$deleteTo.'&q='.urlencode($deleteSearch));
         }
         if ($action==='delete') {
             $id=(int)($_POST['id'] ?? 0);
-            $stmt=$pdo->prepare("SELECT a.id,a.attendance_date,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.id=:id");$stmt->execute([':id'=>$id]);$old=$stmt->fetch();
-            if(!$old) throw new RuntimeException('Data absensi tidak ditemukan.');
-            $payrollCheck=$pdo->prepare("SELECT COUNT(*) FROM payrolls p JOIN attendances a ON a.employee_id=p.employee_id AND a.attendance_date BETWEEN p.period_start AND p.period_end WHERE a.id=:id");$payrollCheck->execute([':id'=>$id]);
-            if((int)$payrollCheck->fetchColumn()>0) throw new RuntimeException('Absensi tidak dapat dihapus karena sudah digunakan pada payroll.');
-            $pdo->prepare("DELETE FROM attendances WHERE id=:id")->execute([':id'=>$id]);
-            log_activity($pdo,'Absensi','DELETE','Menghapus absensi '.$old['full_name'].' tanggal '.$old['attendance_date'],$id,'attendances');
-            $_SESSION['attendance_success']='Data absensi berhasil dihapus.'; redirect('pages/attendances/index.php?from='.$old['attendance_date'].'&to='.$old['attendance_date']);
+            $pdo->beginTransaction();
+            try {
+                $stmt=$pdo->prepare("SELECT a.id,a.employee_id,a.attendance_date,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.id=:id FOR UPDATE");$stmt->execute([':id'=>$id]);$old=$stmt->fetch();
+                if(!$old) throw new RuntimeException('Data absensi tidak ditemukan.');
+                payroll_assert_attendance_editable($pdo, (int)$old['employee_id'], $old['attendance_date'], 'dihapus');
+                $pdo->prepare("DELETE FROM attendances WHERE id=:id")->execute([':id'=>$id]);
+                $stalePayrolls = payroll_mark_attendance_changed($pdo, (int)$old['employee_id'], $old['attendance_date'], 'Data absensi dihapus; payroll perlu dihitung ulang.');
+                log_activity($pdo,'Absensi','DELETE','Menghapus absensi '.$old['full_name'].' tanggal '.$old['attendance_date'],$id,'attendances');
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $e;
+            }
+            $_SESSION['attendance_success']='Data absensi berhasil dihapus.'.($stalePayrolls > 0 ? ' Payroll Draft terkait harus dihitung ulang.' : ''); redirect('pages/attendances/index.php?from='.$old['attendance_date'].'&to='.$old['attendance_date']);
         }
         $id=(int)($_POST['id'] ?? 0); $employeeId=(int)($_POST['employee_id'] ?? 0); $date=$_POST['attendance_date'] ?? '';
         if($employeeId<=0 || !preg_match('/^\d{4}-\d{2}-\d{2}$/',$date)) throw new RuntimeException('Karyawan dan tanggal wajib diisi.');
         $employee=$pdo->prepare("SELECT full_name FROM employees WHERE id=:id AND employment_status='active'");$employee->execute([':id'=>$employeeId]);$employeeName=$employee->fetchColumn();
         if(!$employeeName) throw new RuntimeException('Karyawan aktif tidak ditemukan.');
         $calculated=attendance_simple_calculate($_POST); $notes=trim($_POST['notes'] ?? '');
+        $pdo->beginTransaction();
         $existingAttendance = null;
         if ($id > 0) {
-            $existingStmt = $pdo->prepare("SELECT employee_id,attendance_date,check_in,check_out,status,reviewed_at,reviewed_by,review_note FROM attendances WHERE id=:id");
+            $existingStmt = $pdo->prepare("SELECT employee_id,attendance_date,check_in,check_out,status,reviewed_at,reviewed_by,review_note FROM attendances WHERE id=:id FOR UPDATE");
             $existingStmt->execute([':id' => $id]);
             $existingAttendance = $existingStmt->fetch(PDO::FETCH_ASSOC);
             if (!$existingAttendance) throw new RuntimeException('Data absensi tidak ditemukan.');
+            payroll_assert_attendance_editable($pdo, (int)$existingAttendance['employee_id'], $existingAttendance['attendance_date'], 'diubah');
         }
-        $duplicate=$pdo->prepare("SELECT id FROM attendances WHERE employee_id=:employee AND attendance_date=:date AND id<>:id");$duplicate->execute([':employee'=>$employeeId,':date'=>$date,':id'=>$id]);
+        payroll_assert_attendance_editable($pdo, $employeeId, $date, $id > 0 ? 'dipindahkan atau diubah' : 'ditambahkan');
+        $duplicate=$pdo->prepare("SELECT id FROM attendances WHERE employee_id=:employee AND attendance_date=:date AND id<>:id FOR UPDATE");$duplicate->execute([':employee'=>$employeeId,':date'=>$date,':id'=>$id]);
         if($duplicate->fetchColumn()) throw new RuntimeException('Karyawan sudah memiliki absensi pada tanggal tersebut. Silakan edit data yang ada.');
         $params=[':employee_id'=>$employeeId,':attendance_date'=>$date,':morning_in'=>$calculated['morning_in'],':morning_out'=>$calculated['morning_out'],':afternoon_in'=>$calculated['afternoon_in'],':afternoon_out'=>$calculated['afternoon_out'],':overtime_in'=>$calculated['overtime_in'],':overtime_out'=>$calculated['overtime_out'],':check_in'=>$calculated['check_in'],':check_out'=>$calculated['check_out'],':late_minutes'=>$calculated['late_minutes'],':early_leave_minutes'=>$calculated['early_leave_minutes'],':work_minutes'=>$calculated['work_minutes'],':overtime_minutes'=>$calculated['overtime_minutes'],':overtime_method'=>$calculated['overtime_method'],':overtime_rate'=>$calculated['overtime_rate'],':overtime_amount'=>$calculated['overtime_amount'],':status'=>$calculated['status'],':attendance_type'=>$calculated['attendance_type'],':attendance_day_value'=>$calculated['attendance_day_value'],':notes'=>$notes?:null];
-        if($id>0){
-            $sameReviewInputs = (int)$existingAttendance['employee_id'] === $employeeId
-                && $existingAttendance['attendance_date'] === $date
-                && ($existingAttendance['check_in'] ?? null) === $calculated['check_in']
-                && ($existingAttendance['check_out'] ?? null) === $calculated['check_out']
-                && ($existingAttendance['status'] ?? null) === $calculated['status'];
-            $params[':reviewed_at'] = $sameReviewInputs ? ($existingAttendance['reviewed_at'] ?? null) : null;
-            $params[':reviewed_by'] = $sameReviewInputs ? ($existingAttendance['reviewed_by'] ?? null) : null;
-            $params[':review_note'] = $sameReviewInputs ? ($existingAttendance['review_note'] ?? null) : null;
-            $params[':id']=$id;$stmt=$pdo->prepare("UPDATE attendances SET employee_id=:employee_id,attendance_date=:attendance_date,morning_in=:morning_in,morning_out=:morning_out,afternoon_in=:afternoon_in,afternoon_out=:afternoon_out,overtime_in=:overtime_in,overtime_out=:overtime_out,check_in=:check_in,check_out=:check_out,late_minutes=:late_minutes,early_leave_minutes=:early_leave_minutes,work_minutes=:work_minutes,overtime_minutes=:overtime_minutes,overtime_method=:overtime_method,overtime_rate=:overtime_rate,overtime_amount=:overtime_amount,status=:status,attendance_type=:attendance_type,attendance_day_value=:attendance_day_value,notes=:notes,source='manual_edit',reviewed_at=:reviewed_at,reviewed_by=:reviewed_by,review_note=:review_note,updated_at=NOW() WHERE id=:id");$stmt->execute($params);$verb='diperbarui';$logAction='UPDATE';
-        } else {
-            $stmt=$pdo->prepare("INSERT INTO attendances (employee_id,attendance_date,morning_in,morning_out,afternoon_in,afternoon_out,overtime_in,overtime_out,check_in,check_out,late_minutes,early_leave_minutes,work_minutes,overtime_minutes,overtime_method,overtime_rate,overtime_amount,status,attendance_type,attendance_day_value,notes,source) VALUES (:employee_id,:attendance_date,:morning_in,:morning_out,:afternoon_in,:afternoon_out,:overtime_in,:overtime_out,:check_in,:check_out,:late_minutes,:early_leave_minutes,:work_minutes,:overtime_minutes,:overtime_method,:overtime_rate,:overtime_amount,:status,:attendance_type,:attendance_day_value,:notes,'manual')");$stmt->execute($params);$id=(int)$pdo->lastInsertId();$verb='ditambahkan';$logAction='CREATE';
+        try {
+            if($id>0){
+                $sameReviewInputs = (int)$existingAttendance['employee_id'] === $employeeId
+                    && $existingAttendance['attendance_date'] === $date
+                    && ($existingAttendance['check_in'] ?? null) === $calculated['check_in']
+                    && ($existingAttendance['check_out'] ?? null) === $calculated['check_out']
+                    && ($existingAttendance['status'] ?? null) === $calculated['status'];
+                $params[':reviewed_at'] = $sameReviewInputs ? ($existingAttendance['reviewed_at'] ?? null) : null;
+                $params[':reviewed_by'] = $sameReviewInputs ? ($existingAttendance['reviewed_by'] ?? null) : null;
+                $params[':review_note'] = $sameReviewInputs ? ($existingAttendance['review_note'] ?? null) : null;
+                $params[':id']=$id;$stmt=$pdo->prepare("UPDATE attendances SET employee_id=:employee_id,attendance_date=:attendance_date,morning_in=:morning_in,morning_out=:morning_out,afternoon_in=:afternoon_in,afternoon_out=:afternoon_out,overtime_in=:overtime_in,overtime_out=:overtime_out,check_in=:check_in,check_out=:check_out,late_minutes=:late_minutes,early_leave_minutes=:early_leave_minutes,work_minutes=:work_minutes,overtime_minutes=:overtime_minutes,overtime_method=:overtime_method,overtime_rate=:overtime_rate,overtime_amount=:overtime_amount,status=:status,attendance_type=:attendance_type,attendance_day_value=:attendance_day_value,notes=:notes,source='manual_edit',reviewed_at=:reviewed_at,reviewed_by=:reviewed_by,review_note=:review_note,updated_at=NOW() WHERE id=:id");$stmt->execute($params);$verb='diperbarui';$logAction='UPDATE';
+            } else {
+                $stmt=$pdo->prepare("INSERT INTO attendances (employee_id,attendance_date,morning_in,morning_out,afternoon_in,afternoon_out,overtime_in,overtime_out,check_in,check_out,late_minutes,early_leave_minutes,work_minutes,overtime_minutes,overtime_method,overtime_rate,overtime_amount,status,attendance_type,attendance_day_value,notes,source) VALUES (:employee_id,:attendance_date,:morning_in,:morning_out,:afternoon_in,:afternoon_out,:overtime_in,:overtime_out,:check_in,:check_out,:late_minutes,:early_leave_minutes,:work_minutes,:overtime_minutes,:overtime_method,:overtime_rate,:overtime_amount,:status,:attendance_type,:attendance_day_value,:notes,'manual')");$stmt->execute($params);$id=(int)$pdo->lastInsertId();$verb='ditambahkan';$logAction='CREATE';
+            }
+            $stalePayrolls = payroll_mark_attendance_changed($pdo, $employeeId, $date, 'Data absensi berubah; payroll perlu dihitung ulang.');
+            if ($existingAttendance && ((int)$existingAttendance['employee_id'] !== $employeeId || $existingAttendance['attendance_date'] !== $date)) {
+                $stalePayrolls += payroll_mark_attendance_changed($pdo, (int)$existingAttendance['employee_id'], $existingAttendance['attendance_date'], 'Data absensi dipindahkan; payroll perlu dihitung ulang.');
+            }
+            log_activity($pdo,'Absensi',$logAction,'Absensi '.$employeeName.' tanggal '.$date.' '.$verb,$id,'attendances');
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
         }
-        log_activity($pdo,'Absensi',$logAction,'Absensi '.$employeeName.' tanggal '.$date.' '.$verb,$id,'attendances');
-        $_SESSION['attendance_success']='Data absensi berhasil '.$verb.'.';
+        $_SESSION['attendance_success']='Data absensi berhasil '.$verb.'.'.($stalePayrolls > 0 ? ' Payroll Draft terkait harus dihitung ulang.' : '');
         $returnFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $_POST['return_from'] ?? '') ? $_POST['return_from'] : $date;
         $returnTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $_POST['return_to'] ?? '') ? $_POST['return_to'] : $date;
         if ($returnFrom > $returnTo) [$returnFrom, $returnTo] = [$returnTo, $returnFrom];
@@ -213,7 +256,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ];
         if (in_array(($_POST['return_review'] ?? ''), ['pending', 'incomplete'], true)) $returnParams['review'] = 'pending';
         redirect('pages/attendances/index.php?'.http_build_query($returnParams).'#attendance-'.$id);
-    } catch(Throwable $e){$error=$e->getMessage();}
+    } catch(Throwable $e){if ($pdo->inTransaction()) $pdo->rollBack(); $error=$e->getMessage();}
 }
 
 $employees=$pdo->query("SELECT id,employee_code,full_name,department FROM employees WHERE employment_status='active' ORDER BY full_name")->fetchAll();
@@ -568,7 +611,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 </main>
 
 <?php if ($attendances && has_role('super_admin', 'admin')): ?>
-<div class="modal fade" id="deleteFilteredModal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><form method="post"><div class="modal-header"><h5 class="modal-title fw-bold">Hapus Absensi yang Ditampilkan</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="delete_filtered"><input type="hidden" name="from" value="<?= htmlspecialchars($filter_from); ?>"><input type="hidden" name="to" value="<?= htmlspecialchars($filter_to); ?>"><input type="hidden" name="q" value="<?= htmlspecialchars($search); ?>"><div class="alert alert-warning">Tindakan ini akan menghapus <strong><?= count($attendances); ?> data</strong> pada hasil yang sedang ditampilkan. Sistem akan membatalkan proses jika ada data yang sudah digunakan payroll.</div><label class="form-label fw-semibold">Ketik HAPUS untuk konfirmasi</label><input class="form-control" name="confirmation" required pattern="HAPUS" autocomplete="off"></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-danger"><i class="bi bi-trash me-1"></i>Hapus <?= count($attendances); ?> Data</button></div></form></div></div></div>
+<div class="modal fade" id="deleteFilteredModal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><form method="post"><div class="modal-header"><h5 class="modal-title fw-bold">Hapus Absensi yang Ditampilkan</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="delete_filtered"><input type="hidden" name="from" value="<?= htmlspecialchars($filter_from); ?>"><input type="hidden" name="to" value="<?= htmlspecialchars($filter_to); ?>"><input type="hidden" name="q" value="<?= htmlspecialchars($search); ?>"><div class="alert alert-warning">Tindakan ini akan menghapus <strong><?= count($attendances); ?> data</strong> pada hasil yang sedang ditampilkan. Payroll Draft terkait akan ditandai perlu Recalculate; payroll Paid/Locked tetap membatalkan penghapusan.</div><label class="form-label fw-semibold">Ketik HAPUS untuk konfirmasi</label><input class="form-control" name="confirmation" required pattern="HAPUS" autocomplete="off"></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-danger"><i class="bi bi-trash me-1"></i>Hapus <?= count($attendances); ?> Data</button></div></form></div></div></div>
 
 <div class="modal fade" id="bulkOvertimeModal" tabindex="-1"><div class="modal-dialog modal-lg"><div class="modal-content"><form method="post" id="bulkOvertimeForm"><div class="modal-header"><div><h5 class="modal-title fw-bold">Atur Tarif Lembur Per Jam</h5><small class="text-muted">Tarif diterapkan pada beberapa tanggal lembur milik satu karyawan.</small></div><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="bulk_overtime_hourly"><div id="bulkOvertimeIds"></div><div class="row g-3"><div class="col-md-7"><label class="form-label fw-semibold">Karyawan dan Tanggal</label><div class="border rounded p-3 bg-light"><div class="fw-semibold" id="bulkOvertimeEmployee">-</div><div class="small text-muted mt-1" id="bulkOvertimeDates">-</div></div></div><div class="col-md-5"><label class="form-label fw-semibold">Tarif Lembur per Jam</label><input class="form-control currency-input" name="bulk_overtime_rate" id="bulkOvertimeRate" value="0" required inputmode="numeric"><small class="text-muted">Pembulatan dilakukan pada setiap tanggal: 40 menit ke atas naik satu jam.</small></div></div><div class="row g-3 mt-1"><div class="col-md-4"><div class="stat-card border-blue h-100"><div class="stat-title">Tanggal Dipilih</div><div class="stat-number" id="bulkSummaryDays">0</div></div></div><div class="col-md-4"><div class="stat-card border-orange h-100"><div class="stat-title">Jam Dibayar</div><div class="stat-number" id="bulkSummaryHours">0</div></div></div><div class="col-md-4"><div class="stat-card border-green h-100"><div class="stat-title">Estimasi Upah</div><div class="stat-number" style="font-size:22px" id="bulkSummaryAmount">Rp 0</div></div></div></div><div class="alert alert-warning mt-3 mb-0"><small>Tanggal yang sudah masuk payroll berstatus dibayar atau dikunci akan ditolak. Payroll draft harus di-generate ulang setelah tarif berubah. Untuk lembur borongan, gunakan tombol edit pada satu tanggal.</small></div></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-nukari"><i class="bi bi-check-lg me-1"></i>Terapkan Tarif</button></div></form></div></div></div>
 <?php endif; ?>

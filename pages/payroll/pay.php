@@ -3,7 +3,9 @@ require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../includes/activity_log.php';
 require_once __DIR__ . '/../finance/helpers.php';
 require_once __DIR__ . '/../../includes/employee_funding_helper.php';
+require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
 require_permission('payroll.pay');
+payroll_ensure_freshness_schema($pdo);
 
 $id = (int)($_GET['id'] ?? $_POST['id'] ?? 0);
 $stmt = $pdo->prepare("SELECT p.*, e.full_name FROM payrolls p JOIN employees e ON e.id=p.employee_id WHERE p.id=:id LIMIT 1");
@@ -11,6 +13,7 @@ $stmt->execute([':id'=>$id]);
 $payroll = $stmt->fetch(PDO::FETCH_ASSOC);
 if (!$payroll) redirect('pages/payroll/index.php?error=Payroll tidak ditemukan');
 if ($payroll['status'] === 'paid') redirect('pages/payroll/detail.php?id='.$id);
+if (!empty($payroll['needs_recalculation'])) redirect('pages/payroll/detail.php?id='.$id.'&recalculate_required=1');
 
 $accounts = $pdo->query("SELECT id,account_name,account_type,current_balance FROM finance_accounts WHERE status='active' ORDER BY is_default DESC,account_name")->fetchAll(PDO::FETCH_ASSOC);
 $operationalFunds = $pdo->query("SELECT f.id,f.fund_code,f.person_name,f.current_balance,f.holder_party_id,p.display_name FROM operational_funds f LEFT JOIN company_parties p ON p.id=f.holder_party_id WHERE f.status='open' AND f.current_balance > 0 ORDER BY COALESCE(p.display_name,f.person_name),f.fund_code")->fetchAll(PDO::FETCH_ASSOC);
@@ -34,11 +37,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($fundingSource === 'operational_fund' && !$operationalFundId) throw new Exception('Pilih Dana Operasional PIC.');
 
         $pdo->beginTransaction();
-        $payrollLock = $pdo->prepare("SELECT status,is_locked FROM payrolls WHERE id=:id LIMIT 1 FOR UPDATE");
+        $payrollLock = $pdo->prepare("SELECT status,is_locked,needs_recalculation FROM payrolls WHERE id=:id LIMIT 1 FOR UPDATE");
         $payrollLock->execute([':id'=>$id]);
         $lockedPayroll = $payrollLock->fetch(PDO::FETCH_ASSOC);
         if (!$lockedPayroll || $lockedPayroll['status'] === 'paid' || (int)$lockedPayroll['is_locked'] === 1) {
             throw new Exception('Payroll ini sudah dibayar atau dikunci. Muat ulang halaman untuk melihat status terbaru.');
+        }
+        if (!empty($lockedPayroll['needs_recalculation'])) {
+            throw new Exception('Payroll tidak dapat dibayar karena absensi atau data sumber berubah. Jalankan Generate/Recalculate Payroll terlebih dahulu.');
         }
         $description = 'Pembayaran gaji '.$payroll['full_name'].' periode '.$payroll['payroll_month'];
         $transactionId = null;

@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../vendor/autoload.php';
 require_once __DIR__ . '/helpers.php';
+require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
@@ -14,8 +15,10 @@ $imported = 0;
 $updated = 0;
 $skipped = 0;
 $notFoundEmployees = [];
+$manualConflicts = [];
 
 attendance_ensure_extended_schema($pdo);
+payroll_ensure_freshness_schema($pdo);
 
 function clean_value($value)
 {
@@ -202,25 +205,12 @@ function attendance_import_defaults(PDO $pdo): array
 
 function attendance_import_assert_payroll_editable(PDO $pdo, int $employeeId, string $date): void
 {
-    $stmt = $pdo->prepare("
-        SELECT id
-        FROM payrolls
-        WHERE employee_id = :employee_id
-          AND :attendance_date BETWEEN period_start AND period_end
-          AND (status = 'paid' OR COALESCE(is_locked, 0) = 1)
-        LIMIT 1
-    ");
-    $stmt->execute([
-        ':employee_id' => $employeeId,
-        ':attendance_date' => $date,
-    ]);
-    if ($stmt->fetchColumn()) {
-        throw new RuntimeException('Import dibatalkan: absensi ' . $date . ' sudah masuk payroll yang dibayar atau dikunci.');
-    }
+    payroll_assert_attendance_editable($pdo, $employeeId, $date, 'diimpor ulang');
 }
 
-function save_simple_import(PDO $pdo, int $employeeId, string $date, array $scanTimes, array $defaults, int &$imported, int &$updated): void
+function save_simple_import(PDO $pdo, int $employeeId, string $date, array $scanTimes, array $defaults, int &$imported, int &$updated, int &$skipped, array &$manualConflicts): void
 {
+    attendance_import_assert_payroll_editable($pdo, $employeeId, $date);
     sort($scanTimes);
     $checkIn = $scanTimes[0] ?? null;
     $checkOut = count($scanTimes) >= 2 ? $scanTimes[count($scanTimes) - 1] : null;
@@ -243,11 +233,20 @@ function save_simple_import(PDO $pdo, int $employeeId, string $date, array $scan
         ':attendance_type' => $calculated['attendance_type'], ':attendance_day_value' => $calculated['attendance_day_value'],
         ':raw_scan_times' => json_encode($scanTimes),
     ];
-    $check = $pdo->prepare("SELECT id,check_in,check_out,status,overtime_method,overtime_rate,overtime_amount,reviewed_at,reviewed_by,review_note FROM attendances WHERE employee_id=:employee_id AND attendance_date=:attendance_date LIMIT 1");
+    $check = $pdo->prepare("SELECT a.id,a.check_in,a.check_out,a.status,a.source,a.overtime_method,a.overtime_rate,a.overtime_amount,a.reviewed_at,a.reviewed_by,a.review_note,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.employee_id=:employee_id AND a.attendance_date=:attendance_date LIMIT 1 FOR UPDATE");
     $check->execute([':employee_id' => $employeeId, ':attendance_date' => $date]);
     $existing = $check->fetch(PDO::FETCH_ASSOC);
     if ($existing) {
-        attendance_import_assert_payroll_editable($pdo, $employeeId, $date);
+        if (($existing['source'] ?? '') !== 'fingerprint') {
+            $skipped++;
+            $manualConflicts[] = [
+                'employee_id' => $employeeId,
+                'full_name' => $existing['full_name'] ?? ('ID ' . $employeeId),
+                'attendance_date' => $date,
+                'source' => $existing['source'] ?? 'manual',
+            ];
+            return;
+        }
         // Import ulang boleh memperbarui scan, tetapi tidak mengganti histori tarif.
         $historical = attendance_simple_calculate([
             'attendance_date' => $date,
@@ -275,9 +274,10 @@ function save_simple_import(PDO $pdo, int $employeeId, string $date, array $scan
         $stmt = $pdo->prepare("INSERT INTO attendances (employee_id,attendance_date,morning_in,afternoon_out,check_in,check_out,late_minutes,early_leave_minutes,work_minutes,overtime_minutes,overtime_method,overtime_rate,overtime_amount,raw_scan_times,status,attendance_type,attendance_day_value,notes,source) VALUES (:employee_id,:attendance_date,:morning_in,:afternoon_out,:check_in,:check_out,:late_minutes,:early_leave_minutes,:work_minutes,:overtime_minutes,:overtime_method,:overtime_rate,:overtime_amount,:raw_scan_times,:status,:attendance_type,:attendance_day_value,'Imported from horizontal fingerprint report','fingerprint')");
         $stmt->execute($params); $imported++;
     }
+    payroll_mark_attendance_changed($pdo, $employeeId, $date, 'Absensi fingerprint diimpor ulang; payroll perlu dihitung ulang.');
 }
 
-function import_horizontal_report(PDO $pdo, array $rows, int &$imported, int &$updated, int &$skipped, array &$notFoundEmployees): bool
+function import_horizontal_report(PDO $pdo, array $rows, int &$imported, int &$updated, int &$skipped, array &$notFoundEmployees, array &$manualConflicts): bool
 {
     $period = horizontal_report_period($rows);
     if (!$period) return false;
@@ -312,43 +312,11 @@ function import_horizontal_report(PDO $pdo, array $rows, int &$imported, int &$u
                 preg_match_all('/\b([01]?\d|2[0-3]):[0-5]\d\b/', clean_value($rows[$scanRow][$column] ?? ''), $matches);
                 foreach ($matches[0] as $time) $scanTimes[] = sprintf('%02d:%s:00', (int)substr($time, 0, strpos($time, ':')), substr($time, strpos($time, ':') + 1));
             }
-            if ($scanTimes) save_simple_import($pdo, (int)$employee['id'], $dateCursor->format('Y-m-d'), array_values(array_unique($scanTimes)), $defaults, $imported, $updated);
+            if ($scanTimes) save_simple_import($pdo, (int)$employee['id'], $dateCursor->format('Y-m-d'), array_values(array_unique($scanTimes)), $defaults, $imported, $updated, $skipped, $manualConflicts);
             $dateCursor = $dateCursor->modify('+1 day');
         }
     }
     return true;
-}
-
-function save_attendance_data(
-    $pdo,
-    $employeeId,
-    $attendanceDate,
-    $morningIn,
-    $morningOut,
-    $afternoonIn,
-    $afternoonOut,
-    $overtimeIn,
-    $overtimeOut,
-    &$imported,
-    &$updated
-) {
-    $scanTimes = array_values(array_filter([
-        $morningIn,
-        $morningOut,
-        $afternoonIn,
-        $afternoonOut,
-        $overtimeIn,
-        $overtimeOut,
-    ]));
-    save_simple_import(
-        $pdo,
-        (int)$employeeId,
-        (string)$attendanceDate,
-        $scanTimes,
-        attendance_import_defaults($pdo),
-        $imported,
-        $updated
-    );
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -391,10 +359,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($error === '') {
                 try {
                     $spreadsheet = IOFactory::load($targetPath);
+                    $pdo->beginTransaction();
 
                     foreach ($spreadsheet->getWorksheetIterator() as $sheet) {
-                        $rows = $sheet->toArray(null, true, true, false);
-                        if (import_horizontal_report($pdo, $rows, $imported, $updated, $skipped, $notFoundEmployees)) {
+                        $dataRange = 'A1:' . $sheet->getHighestDataColumn() . $sheet->getHighestDataRow();
+                        $rows = $sheet->rangeToArray($dataRange, null, true, true, false);
+                        if (import_horizontal_report($pdo, $rows, $imported, $updated, $skipped, $notFoundEmployees, $manualConflicts)) {
                             continue;
                         }
                         $yearMonth = get_year_month_from_sheet($rows);
@@ -465,17 +435,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 }
 
                                 $legacyScans = array_values(array_filter([$morningIn, $morningOut, $afternoonIn, $afternoonOut, $overtimeIn, $overtimeOut]));
-                                save_simple_import($pdo, (int)$employee['id'], $attendanceDate, $legacyScans, attendance_import_defaults($pdo), $imported, $updated);
+                                save_simple_import($pdo, (int)$employee['id'], $attendanceDate, $legacyScans, attendance_import_defaults($pdo), $imported, $updated, $skipped, $manualConflicts);
                             }
                         }
                     }
 
                     if ($imported === 0 && $updated === 0 && $skipped === 0) {
-                        $error = 'Tidak ada data absensi yang terbaca dari file.';
+                        throw new RuntimeException('Tidak ada data absensi yang terbaca dari file.');
                     } else {
-                        $success = "Import selesai. Data baru: {$imported}, data diperbarui: {$updated}, dilewati: {$skipped}.";
+                        $pdo->commit();
+                        $success = "Import selesai. Data baru: {$imported}, data diperbarui: {$updated}, dilewati: {$skipped}. Payroll Draft terkait ditandai perlu dihitung ulang.";
                     }
                 } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
                     $error = 'Gagal membaca file. Detail: ' . $e->getMessage();
                 }
         }
@@ -528,10 +500,35 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         <?php endif; ?>
 
+        <?php if (!empty($manualConflicts)): ?>
+            <div class="alert alert-warning rounded-3">
+                <strong><?= count($manualConflicts); ?> koreksi manual tidak ditimpa oleh import:</strong>
+                <ul class="mb-0 mt-2">
+                    <?php foreach (array_slice($manualConflicts, 0, 20) as $conflict): ?>
+                        <li>
+                            <?= htmlspecialchars($conflict['full_name']); ?> ·
+                            <?= date('d M Y', strtotime($conflict['attendance_date'])); ?> ·
+                            sumber <?= htmlspecialchars($conflict['source']); ?>
+                        </li>
+                    <?php endforeach; ?>
+                </ul>
+                <?php if (count($manualConflicts) > 20): ?>
+                    <div class="small mt-2">Dan <?= count($manualConflicts) - 20; ?> konflik lainnya.</div>
+                <?php endif; ?>
+                <div class="small mt-2">Periksa data manual tersebut dan hapus/edit secara sengaja jika file fingerprint harus digunakan.</div>
+            </div>
+        <?php endif; ?>
+
         <form method="POST" enctype="multipart/form-data">
+
+            <?= csrf_field(); ?>
 
             <div class="alert alert-info rounded-3">
                 Sistem menggabungkan seluruh scan pada satu tanggal. Scan pertama menjadi <strong>jam datang</strong>, scan terakhir menjadi <strong>jam pulang</strong>. Semua hari memakai nilai standar 8 jam; setengah hari ditentukan dari rentang scan pagi/siang. Hari dengan satu scan tetap diimpor untuk diperiksa manual.
+            </div>
+
+            <div class="alert alert-warning rounded-3">
+                Import biasa tidak menghapus tanggal kosong dan tidak menimpa koreksi manual. Perubahan pada periode payroll Draft akan menandai payroll <strong>Perlu Recalculate</strong>; payroll Paid/Locked tetap ditolak.
             </div>
 
             <div class="mb-3">

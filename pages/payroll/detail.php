@@ -6,6 +6,9 @@ require_once __DIR__ . '/../../includes/attendance_overtime_helper.php';
 require_once __DIR__ . '/../../includes/employee_funding_helper.php';
 require_once __DIR__ . '/../finance/helpers.php';
 require_once __DIR__ . '/../../includes/activity_log.php';
+require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
+
+payroll_ensure_freshness_schema($pdo);
 
 $pageTitle = 'Detail Payroll - Nukari';
 
@@ -58,6 +61,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'unloc
                     payment_posting_mode = 'posted',
                     payment_historical_reason = NULL,
                     is_locked = 0,
+                    needs_recalculation = 1,
+                    recalculation_reason = 'Payroll dibuka kembali; verifikasi dan hitung ulang sebelum dibayar.',
+                    attendance_changed_at = NOW(),
                     unlocked_at = NOW(),
                     unlocked_by = :unlocked_by,
                     unlock_reason = :unlock_reason,
@@ -94,6 +100,10 @@ if (isset($_GET['locked'])) {
 
 if (isset($_GET['unlocked'])) {
     $success = 'Payroll berhasil dibuka kembali. Status dikembalikan menjadi Draft.';
+}
+
+if (isset($_GET['recalculate_required'])) {
+    $error = 'Payroll tidak dapat dibayar karena data sumber berubah. Jalankan Generate/Recalculate Payroll terlebih dahulu.';
 }
 
 
@@ -194,6 +204,7 @@ if (function_exists('payroll_workforce_schema_ready') && payroll_workforce_schem
 
 $isLocked = ((int)($payroll['is_locked'] ?? 0) === 1);
 $isPaid = ($payroll['status'] === 'paid');
+$needsRecalculation = !empty($payroll['needs_recalculation']);
 
 $componentStmt = $pdo->prepare("
     SELECT *
@@ -334,12 +345,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </p>
             <br>
             <div class="d-flex flex-wrap gap-2 mt-3">
-                <?php if (!$isPaid && !$isLocked): ?>
+                <?php if (!$isPaid && !$isLocked && !$needsRecalculation): ?>
                     <a href="<?= base_url('pages/payroll/pay.php?id=' . $payroll['id']); ?>"
                         class="btn btn-success"
                         onclick="return confirm('Tandai payroll ini sebagai PAID dan LOCKED? Setelah locked, payroll tidak akan berubah oleh generate ulang.');">
                         <i class="bi bi-check-circle me-1"></i> Tandai Paid & Lock
                     </a>
+                <?php elseif (!$isPaid && !$isLocked): ?>
+                    <button type="button" class="btn btn-secondary" disabled title="Generate/Recalculate payroll terlebih dahulu">
+                        <i class="bi bi-arrow-repeat me-1"></i> Perlu Recalculate
+                    </button>
                 <?php endif; ?>
 
                 <?php if ($isLocked && $canUnlockPayroll): ?>
@@ -416,6 +431,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <?php endif; ?>
                     </div>
                 </div>
+            </div>
+        </div>
+    <?php elseif ($needsRecalculation): ?>
+        <div class="alert alert-warning border-0 shadow-sm rounded-4 mb-4">
+            <div class="fw-bold mb-1"><i class="bi bi-exclamation-triangle me-1"></i> Payroll perlu dihitung ulang.</div>
+            <div class="small">
+                <?= htmlspecialchars($payroll['recalculation_reason'] ?: 'Data sumber payroll berubah setelah perhitungan terakhir.'); ?>
+                Pembayaran diblokir sampai admin menjalankan Generate/Recalculate Payroll.
             </div>
         </div>
     <?php elseif (!empty($payroll['unlock_reason'])): ?>
