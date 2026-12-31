@@ -42,6 +42,7 @@ payroll_setting_add_column($pdo, 'overtime_multiplier', "DECIMAL(5,2) NOT NULL D
 payroll_setting_add_column($pdo, 'default_overtime_method', "VARCHAR(20) NOT NULL DEFAULT 'hourly' AFTER overtime_multiplier");
 payroll_setting_add_column($pdo, 'default_overtime_rate', "DECIMAL(15,2) NOT NULL DEFAULT 0 AFTER default_overtime_method");
 payroll_setting_add_column($pdo, 'default_overtime_fixed_amount', "DECIMAL(15,2) NOT NULL DEFAULT 0 AFTER default_overtime_rate");
+payroll_setting_add_column($pdo, 'overtime_formula_effective_date', "DATE NULL AFTER default_overtime_fixed_amount");
 payroll_setting_add_column($pdo, 'loan_installment_max_percent', "DECIMAL(5,2) NOT NULL DEFAULT 50.00 AFTER default_overtime_fixed_amount");
 payroll_setting_add_column($pdo, 'bpjs_health_percent', "DECIMAL(5,2) NOT NULL DEFAULT 0.00 AFTER overtime_multiplier");
 payroll_setting_add_column($pdo, 'bpjs_employment_percent', "DECIMAL(5,2) NOT NULL DEFAULT 0.00 AFTER bpjs_health_percent");
@@ -107,9 +108,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $setting_name = clean_input($_POST['setting_name'] ?? '');
     $start_day = (int)($_POST['start_day'] ?? 16);
     $end_day = (int)($_POST['end_day'] ?? 15);
-    $default_overtime_method = in_array(($_POST['default_overtime_method'] ?? 'hourly'), ['hourly', 'fixed'], true) ? $_POST['default_overtime_method'] : 'hourly';
-    $default_overtime_rate = max(0, (float)preg_replace('/[^0-9]/', '', (string)($_POST['default_overtime_rate'] ?? 0)));
-    $default_overtime_fixed_amount = max(0, (float)preg_replace('/[^0-9]/', '', (string)($_POST['default_overtime_fixed_amount'] ?? 0)));
+    // Pengaturan impor lama disimpan untuk kompatibilitas; impor baru selalu menunda nilai lembur.
+    $default_overtime_method = $setting['default_overtime_method'] ?? 'hourly';
+    $default_overtime_rate = (float)($setting['default_overtime_rate'] ?? 0);
+    $default_overtime_fixed_amount = (float)($setting['default_overtime_fixed_amount'] ?? 0);
+    $overtime_formula_effective_date = trim((string)($_POST['overtime_formula_effective_date'] ?? ''));
     $loan_installment_max_percent = (float)($_POST['loan_installment_max_percent'] ?? 50);
     $notes = clean_input($_POST['notes'] ?? '');
 
@@ -121,6 +124,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'Tanggal tutup buku harus antara 1 sampai 31.';
     } elseif (!payroll_period_is_contiguous($start_day, $end_day)) {
         $error = 'Periode harus berurutan tanpa tanggal ganda atau celah. Untuk tutup buku tanggal 15, tanggal mulai harus 16.';
+    } elseif (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $overtime_formula_effective_date)) {
+        $error = 'Tanggal efektif rumus lembur wajib diisi dengan format tanggal yang valid.';
     } elseif ($loan_installment_max_percent < 1 || $loan_installment_max_percent > 100) {
         $error = 'Batas cicilan loan harus antara 1% sampai 100%.';
     } else {
@@ -132,6 +137,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 default_overtime_method = :default_overtime_method,
                 default_overtime_rate = :default_overtime_rate,
                 default_overtime_fixed_amount = :default_overtime_fixed_amount,
+                overtime_formula_effective_date = :overtime_formula_effective_date,
                 loan_installment_max_percent = :loan_installment_max_percent,
                 notes = :notes,
                 is_active = 1,
@@ -146,6 +152,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ':default_overtime_method' => $default_overtime_method,
             ':default_overtime_rate' => $default_overtime_rate,
             ':default_overtime_fixed_amount' => $default_overtime_fixed_amount,
+            ':overtime_formula_effective_date' => $overtime_formula_effective_date,
             ':loan_installment_max_percent' => $loan_installment_max_percent,
             ':notes' => $notes ?: null,
             ':id' => $setting['id']
@@ -239,26 +246,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
 
             <div class="col-12 mt-4">
-                <h5 class="fw-bold mb-0">Default Lembur Impor Absensi</h5>
-                <small class="text-muted">Nilai ini dipakai sebagai default saat file absensi diimpor dan tidak mengubah payroll yang sudah tersimpan.</small>
+                <h5 class="fw-bold mb-0">Kebijakan Lembur Absensi</h5>
+                <small class="text-muted">Rumus baru berlaku prospektif dan tidak mengubah snapshot lembur sebelum tanggal efektif.</small>
             </div>
 
             <div class="col-md-3">
-                <label class="form-label fw-semibold">Metode Default Import</label>
-                <select name="default_overtime_method" class="form-select">
-                    <option value="hourly" <?= payroll_selected($setting['default_overtime_method'] ?? 'hourly', 'hourly'); ?>>Tarif per jam</option>
-                    <option value="fixed" <?= payroll_selected($setting['default_overtime_method'] ?? 'hourly', 'fixed'); ?>>Borongan</option>
-                </select>
+                <label class="form-label fw-semibold">Tanggal Efektif Rumus 1,5× / 2×</label>
+                <input type="date" name="overtime_formula_effective_date" class="form-control" value="<?= htmlspecialchars($setting['overtime_formula_effective_date'] ?? '2026-10-16'); ?>" required>
+                <small class="text-muted">Hanya untuk pilihan Rumus upah bulanan. Tarif per jam manual tidak memakai pengali ini.</small>
             </div>
 
-            <div class="col-md-3">
-                <label class="form-label fw-semibold">Tarif Lembur Default/Jam</label>
-                <input type="text" name="default_overtime_rate" class="form-control currency-input" value="<?= htmlspecialchars(number_format((float)($setting['default_overtime_rate'] ?? 0), 0, ',', '.')); ?>">
-            </div>
-
-            <div class="col-md-3">
-                <label class="form-label fw-semibold">Borongan Default</label>
-                <input type="text" name="default_overtime_fixed_amount" class="form-control currency-input" value="<?= htmlspecialchars(number_format((float)($setting['default_overtime_fixed_amount'] ?? 0), 0, ',', '.')); ?>">
+            <div class="col-md-9">
+                <div class="alert alert-info mb-0"><strong>Impor absensi dahulu, isi lembur kemudian.</strong> Impor baru menandai lembur sebagai Belum diisi. Buka Data Absensi → Isi Nilai Lembur untuk memilih tarif per jam, nominal total, atau rumus upah bulanan.</div>
             </div>
 
             <div class="col-12 mt-4">
@@ -308,12 +307,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <td>Senin–Minggu memakai aturan yang sama: hari penuh bernilai 1 hari (8 jam standar). Setengah hari pagi/siang bernilai 0,5 hari berdasarkan jam absensi.</td>
                     </tr>
                     <tr>
-                        <th>Default Lembur Impor</th>
-                        <td><?= ($setting['default_overtime_method'] ?? 'hourly') === 'fixed' ? 'Borongan' : 'Tarif per jam'; ?> — tarif/jam Rp <?= number_format((float)($setting['default_overtime_rate'] ?? 0), 0, ',', '.'); ?>, borongan Rp <?= number_format((float)($setting['default_overtime_fixed_amount'] ?? 0), 0, ',', '.'); ?></td>
+                        <th>Rumus Lembur Hari Kerja</th>
+                        <td>Berlaku mulai <?= !empty($setting['overtime_formula_effective_date']) ? date('d M Y', strtotime($setting['overtime_formula_effective_date'])) : '-'; ?>. Upah per jam = upah bulanan acuan ÷ 173; jam pertama 1,5× dan jam berikutnya 2×.</td>
                     </tr>
                     <tr>
                         <th>Komponen Ringkasan Gaji</th>
-                        <td>BPJS, pajak, multiplier lembur, tambahan, dan potongan tetap diatur pada Ringkasan Gaji. Halaman ini tidak mengubah perhitungannya.</td>
+                        <td>BPJS, pajak, tambahan, dan potongan tetap diatur pada Ringkasan Gaji. Payroll menjumlahkan snapshot lembur dari absensi.</td>
                     </tr>
                 </tbody>
             </table>

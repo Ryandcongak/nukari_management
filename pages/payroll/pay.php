@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../includes/activity_log.php';
 require_once __DIR__ . '/../finance/helpers.php';
 require_once __DIR__ . '/../../includes/employee_funding_helper.php';
 require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
+require_once __DIR__ . '/../../includes/attendance_overtime_helper.php';
 require_permission('payroll.pay');
 payroll_ensure_freshness_schema($pdo);
 
@@ -37,7 +38,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($fundingSource === 'operational_fund' && !$operationalFundId) throw new Exception('Pilih Dana Operasional PIC.');
 
         $pdo->beginTransaction();
-        $payrollLock = $pdo->prepare("SELECT status,is_locked,needs_recalculation FROM payrolls WHERE id=:id LIMIT 1 FOR UPDATE");
+        $payrollLock = $pdo->prepare("SELECT status,is_locked,needs_recalculation,employee_id,period_start,period_end FROM payrolls WHERE id=:id LIMIT 1 FOR UPDATE");
         $payrollLock->execute([':id'=>$id]);
         $lockedPayroll = $payrollLock->fetch(PDO::FETCH_ASSOC);
         if (!$lockedPayroll || $lockedPayroll['status'] === 'paid' || (int)$lockedPayroll['is_locked'] === 1) {
@@ -46,6 +47,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!empty($lockedPayroll['needs_recalculation'])) {
             throw new Exception('Payroll tidak dapat dibayar karena absensi atau data sumber berubah. Jalankan Generate/Recalculate Payroll terlebih dahulu.');
         }
+        attendance_assert_period_overtime_complete($pdo, (int)$lockedPayroll['employee_id'], $lockedPayroll['period_start'], $lockedPayroll['period_end'], $payroll['full_name']);
         $description = 'Pembayaran gaji '.$payroll['full_name'].' periode '.$payroll['payroll_month'];
         $transactionId = null;
         $paymentAccountId = null;

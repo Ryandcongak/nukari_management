@@ -122,4 +122,52 @@ foreach ($roundingCases as $minutes => $expectedHours) {
     }
 }
 
-echo "Attendance rule tests passed (" . count($cases) . " classifications, " . count($reviewCases) . " review states, {$uniformAssertions} weekday assertions, " . count($roundingCases) . " rounding assertions).\n";
+$tieredCases = [1 => 15000.0, 2 => 35000.0, 3 => 55000.0];
+foreach ($tieredCases as $hours => $expectedAmount) {
+    $actualAmount = attendance_tiered_overtime_amount(10000, $hours);
+    if (abs($actualAmount - $expectedAmount) > 0.001) {
+        fwrite(STDERR, "FAIL tiered overtime {$hours} hour(s): expected {$expectedAmount}, got {$actualAmount}\n");
+        exit(1);
+    }
+}
+
+$tieredAttendanceCases = [
+    ['18:30', 15000.0],
+    ['19:30', 35000.0],
+    ['20:30', 55000.0],
+];
+foreach ($tieredAttendanceCases as [$checkOut, $expectedAmount]) {
+    $actual = attendance_simple_calculate([
+        'attendance_date' => '2026-11-25',
+        'check_in' => '08:00',
+        'check_out' => $checkOut,
+        'overtime_method' => 'hourly',
+        'overtime_rate' => 10000,
+        'overtime_formula' => 'tiered',
+    ]);
+    if (abs((float)$actual['overtime_amount'] - $expectedAmount) > 0.001) {
+        fwrite(STDERR, "FAIL tiered attendance ending {$checkOut}: expected {$expectedAmount}, got {$actual['overtime_amount']}\n");
+        exit(1);
+    }
+}
+
+$legacy = attendance_simple_calculate([
+    'attendance_date' => '2026-11-24',
+    'check_in' => '08:00',
+    'check_out' => '19:30',
+    'overtime_method' => 'hourly',
+    'overtime_rate' => 10000,
+    'overtime_formula' => 'legacy',
+]);
+if (abs((float)$legacy['overtime_amount'] - 20000.0) > 0.001) {
+    fwrite(STDERR, "FAIL legacy overtime snapshot behavior changed\n");
+    exit(1);
+}
+
+if (attendance_uses_tiered_overtime_formula('2026-10-15', '2026-10-16')
+    || !attendance_uses_tiered_overtime_formula('2026-10-16', '2026-10-16')) {
+    fwrite(STDERR, "FAIL overtime effective-date boundary\n");
+    exit(1);
+}
+
+echo "Attendance rule tests passed (" . count($cases) . " classifications, " . count($reviewCases) . " review states, {$uniformAssertions} weekday assertions, " . count($roundingCases) . " rounding assertions, " . count($tieredCases) . " tiered formula assertions).\n";

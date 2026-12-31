@@ -23,15 +23,18 @@ $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         $action=$_POST['action'] ?? 'save';
-        if ($action==='bulk_overtime_hourly') {
+        if (in_array($action, ['bulk_overtime_hourly', 'bulk_overtime_save'], true)) {
             require_role('super_admin', 'admin');
+            $bulkMethod = $action === 'bulk_overtime_hourly' ? 'hourly' : attendance_overtime_method($_POST['overtime_method'] ?? 'manual_hourly');
+            if ($bulkMethod === 'pending') throw new RuntimeException('Pilih metode untuk mengisi nilai lembur.');
+            if ($bulkMethod === 'fixed' && trim((string)($_POST['overtime_amount'] ?? '')) === '') {
+                throw new RuntimeException('Isi nominal total lembur. Masukkan 0 hanya jika memang tidak dibayar.');
+            }
+            $bulkRate = $bulkMethod === 'manual_hourly' ? attendance_overtime_money($_POST['overtime_rate'] ?? 0) : 0.0;
+            $bulkAmount = $bulkMethod === 'fixed' ? attendance_overtime_money($_POST['overtime_amount'] ?? 0) : 0.0;
             $attendanceIds = array_values(array_unique(array_filter(array_map('intval', $_POST['attendance_ids'] ?? []))));
-            $overtimeRate = max(0, (float)preg_replace('/[^0-9]/', '', (string)($_POST['bulk_overtime_rate'] ?? '0')));
             if (!$attendanceIds || count($attendanceIds) > 200) {
                 throw new RuntimeException('Pilih minimal satu dan maksimal 200 tanggal lembur.');
-            }
-            if ($overtimeRate <= 0) {
-                throw new RuntimeException('Tarif lembur per jam harus lebih dari nol.');
             }
 
             $pdo->beginTransaction();
@@ -63,11 +66,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
 
             try {
-                $update = $pdo->prepare("UPDATE attendances SET overtime_method='hourly',overtime_rate=:rate,overtime_amount=:amount,updated_at=NOW() WHERE id=:id");
+                $update = $pdo->prepare("UPDATE attendances SET overtime_method=:method,overtime_rate=:rate,overtime_amount=:amount,updated_at=NOW() WHERE id=:id");
                 $totalAmount = 0.0;
+                $appliedRate = 0.0;
                 foreach ($selectedRows as $selectedRow) {
-                    $amount = attendance_payable_overtime_hours((int)$selectedRow['overtime_minutes']) * $overtimeRate;
-                    $update->execute([':rate'=>$overtimeRate, ':amount'=>$amount, ':id'=>(int)$selectedRow['id']]);
+                    $policyInput = attendance_apply_employee_overtime_policy(
+                        $pdo,
+                        (int)$selectedRow['employee_id'],
+                        $selectedRow['attendance_date'],
+                        ['overtime_method' => $bulkMethod, 'overtime_rate' => $bulkRate]
+                    );
+                    if ($bulkMethod === 'hourly' && ($policyInput['overtime_formula'] ?? 'legacy') !== 'tiered') {
+                        throw new RuntimeException('Hitung ulang otomatis hanya berlaku pada atau setelah tanggal efektif rumus lembur.');
+                    }
+                    $appliedRate = (float)($policyInput['overtime_rate'] ?? 0);
+                    if ($bulkMethod === 'hourly' && $appliedRate <= 0) {
+                        throw new RuntimeException('Upah bulanan acuan lembur karyawan belum diisi. Lengkapi data karyawan terlebih dahulu.');
+                    }
+                    $amount = attendance_overtime_amount_for_minutes((int)$selectedRow['overtime_minutes'], $bulkMethod, $appliedRate, $bulkAmount, $policyInput['overtime_formula'] ?? 'legacy');
+                    $update->execute([':method'=>$bulkMethod, ':rate'=>$appliedRate, ':amount'=>$amount, ':id'=>(int)$selectedRow['id']]);
                     $totalAmount += $amount;
                 }
                 payroll_mark_attendance_range_changed(
@@ -77,13 +94,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     max($selectedDates),
                     'Tarif lembur absensi diperbarui; payroll perlu dihitung ulang.'
                 );
-                log_activity($pdo,'Absensi','UPDATE','Mengatur tarif lembur per jam '.$selectedRows[0]['full_name'].' untuk '.count($selectedRows).' tanggal menjadi '.rupiah($overtimeRate).' per jam; total '.rupiah($totalAmount),null,'attendances');
+                log_activity($pdo,'Absensi','UPDATE','Mengisi lembur '.$selectedRows[0]['full_name'].' untuk '.count($selectedRows).' tanggal; metode '.attendance_overtime_method_label($bulkMethod).'; tarif '.rupiah($appliedRate).'; total '.rupiah($totalAmount),null,'attendances');
                 $pdo->commit();
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
-            $_SESSION['attendance_success']='Tarif lembur '.$selectedRows[0]['full_name'].' berhasil diterapkan ke '.count($selectedRows).' tanggal. Total nilai lembur: '.rupiah($totalAmount).'.';
+            $_SESSION['attendance_success']='Lembur '.$selectedRows[0]['full_name'].' berhasil diisi untuk '.count($selectedRows).' tanggal. Total nilai lembur: '.rupiah($totalAmount).'. Payroll Draft terkait perlu dihitung ulang.';
             $bulkReturn = ['from'=>$filter_from, 'to'=>$filter_to, 'q'=>$search];
             if ($reviewOnly) $bulkReturn['review'] = 'pending';
             redirect('pages/attendances/index.php?'.http_build_query($bulkReturn));
@@ -207,7 +224,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if($employeeId<=0 || !preg_match('/^\d{4}-\d{2}-\d{2}$/',$date)) throw new RuntimeException('Karyawan dan tanggal wajib diisi.');
         $employee=$pdo->prepare("SELECT full_name FROM employees WHERE id=:id AND employment_status='active'");$employee->execute([':id'=>$employeeId]);$employeeName=$employee->fetchColumn();
         if(!$employeeName) throw new RuntimeException('Karyawan aktif tidak ditemukan.');
-        $calculated=attendance_simple_calculate($_POST); $notes=trim($_POST['notes'] ?? '');
+        $manualInput = $_POST;
+        $manualInput['overtime_method'] = attendance_overtime_method($_POST['overtime_method'] ?? 'pending');
+        if ($manualInput['overtime_method'] === 'fixed' && trim((string)($_POST['overtime_amount'] ?? '')) === '') {
+            throw new RuntimeException('Isi nominal total lembur. Masukkan 0 hanya jika memang tidak dibayar.');
+        }
+        $manualInput['overtime_rate'] = in_array($manualInput['overtime_method'], ['hourly', 'manual_hourly'], true)
+            ? attendance_overtime_money($_POST['overtime_rate'] ?? 0) : 0.0;
+        $manualInput['overtime_amount'] = $manualInput['overtime_method'] === 'fixed'
+            ? attendance_overtime_money($_POST['overtime_amount'] ?? 0) : 0.0;
+        $calculationInput = attendance_apply_employee_overtime_policy($pdo, $employeeId, $date, $manualInput);
+        $calculated=attendance_simple_calculate($calculationInput); $notes=trim($_POST['notes'] ?? '');
         $pdo->beginTransaction();
         $existingAttendance = null;
         if ($id > 0) {
@@ -348,8 +375,10 @@ $totalEarlyLeave = 0;
 $totalLeave = 0;
 $totalHalfDays = 0;
 $totalIncompleteScans = 0;
+$totalPendingOvertime = 0;
 
 foreach ($attendances as $att) {
+    if (attendance_overtime_is_pending($att)) $totalPendingOvertime++;
     $dayClass = attendance_day_classification($att['check_in'] ?? null, $att['check_out'] ?? null, $att['status'] ?? null);
     $totalPresent += (float)$dayClass['value'];
 
@@ -477,7 +506,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             <?php if ($attendances && has_role('super_admin', 'admin')): ?>
                 <div class="d-flex gap-2 flex-wrap">
                     <button type="button" class="btn btn-outline-primary btn-sm" id="bulkOvertimeButton" data-bs-toggle="modal" data-bs-target="#bulkOvertimeModal" disabled>
-                        <i class="bi bi-clock-history me-1"></i> Atur Tarif Lembur (<span id="bulkOvertimeCount">0</span>)
+                        <i class="bi bi-clock-history me-1"></i> Isi Nilai Lembur (<span id="bulkOvertimeCount">0</span>)
                     </button>
                     <?php if (!$reviewOnly): ?><button type="button" class="btn btn-outline-danger btn-sm" data-bs-toggle="modal" data-bs-target="#deleteFilteredModal">
                         <i class="bi bi-trash me-1"></i> Hapus Semua yang Ditampilkan
@@ -485,6 +514,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </div>
             <?php endif; ?>
         </div>
+        <?php if ($totalPendingOvertime > 0): ?>
+            <div class="alert alert-warning"><strong><?= $totalPendingOvertime; ?> absensi memiliki lembur yang belum diisi.</strong> Centang tanggal untuk satu karyawan, lalu klik <strong>Isi Nilai Lembur</strong>. Lengkapi sebelum memproses payroll.</div>
+        <?php endif; ?>
         <div class="table-responsive">
             <table class="table table-hover align-middle">
                 <thead>
@@ -567,7 +599,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
                                 <td><?= format_minutes_attendance($att['work_minutes']); ?></td>
                                 <td><?= format_minutes_attendance($att['overtime_minutes'] ?? 0); ?></td>
-                                <td><div class="fw-semibold"><?= rupiah($att['overtime_amount'] ?? 0); ?></div><small class="text-muted"><?= ($att['overtime_method'] ?? 'hourly') === 'fixed' ? 'Borongan' : 'Per jam · '.rupiah($att['overtime_rate'] ?? 0); ?></small></td>
+                                <td><?php if (attendance_overtime_is_pending($att)): ?><span class="badge bg-warning text-dark">Belum diisi</span><?php else: ?><div class="fw-semibold"><?= rupiah($att['overtime_amount'] ?? 0); ?></div><?php if (($att['overtime_method'] ?? '') !== 'pending'): ?><small class="text-muted"><?= htmlspecialchars(attendance_overtime_method_label($att['overtime_method'] ?? 'hourly')); ?><?= in_array($att['overtime_method'] ?? '', ['hourly', 'manual_hourly'], true) ? ' · '.rupiah($att['overtime_rate'] ?? 0).'/jam' : ''; ?></small><?php endif; ?><?php endif; ?></td>
 
                                 <td>
                                     <?php if ($reviewState === 'pending'): ?>
@@ -613,41 +645,93 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 <?php if ($attendances && has_role('super_admin', 'admin')): ?>
 <div class="modal fade" id="deleteFilteredModal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><form method="post"><div class="modal-header"><h5 class="modal-title fw-bold">Hapus Absensi yang Ditampilkan</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="delete_filtered"><input type="hidden" name="from" value="<?= htmlspecialchars($filter_from); ?>"><input type="hidden" name="to" value="<?= htmlspecialchars($filter_to); ?>"><input type="hidden" name="q" value="<?= htmlspecialchars($search); ?>"><div class="alert alert-warning">Tindakan ini akan menghapus <strong><?= count($attendances); ?> data</strong> pada hasil yang sedang ditampilkan. Payroll Draft terkait akan ditandai perlu Recalculate; payroll Paid/Locked tetap membatalkan penghapusan.</div><label class="form-label fw-semibold">Ketik HAPUS untuk konfirmasi</label><input class="form-control" name="confirmation" required pattern="HAPUS" autocomplete="off"></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-danger"><i class="bi bi-trash me-1"></i>Hapus <?= count($attendances); ?> Data</button></div></form></div></div></div>
 
-<div class="modal fade" id="bulkOvertimeModal" tabindex="-1"><div class="modal-dialog modal-lg"><div class="modal-content"><form method="post" id="bulkOvertimeForm"><div class="modal-header"><div><h5 class="modal-title fw-bold">Atur Tarif Lembur Per Jam</h5><small class="text-muted">Tarif diterapkan pada beberapa tanggal lembur milik satu karyawan.</small></div><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="bulk_overtime_hourly"><div id="bulkOvertimeIds"></div><div class="row g-3"><div class="col-md-7"><label class="form-label fw-semibold">Karyawan dan Tanggal</label><div class="border rounded p-3 bg-light"><div class="fw-semibold" id="bulkOvertimeEmployee">-</div><div class="small text-muted mt-1" id="bulkOvertimeDates">-</div></div></div><div class="col-md-5"><label class="form-label fw-semibold">Tarif Lembur per Jam</label><input class="form-control currency-input" name="bulk_overtime_rate" id="bulkOvertimeRate" value="0" required inputmode="numeric"><small class="text-muted">Pembulatan dilakukan pada setiap tanggal: 40 menit ke atas naik satu jam.</small></div></div><div class="row g-3 mt-1"><div class="col-md-4"><div class="stat-card border-blue h-100"><div class="stat-title">Tanggal Dipilih</div><div class="stat-number" id="bulkSummaryDays">0</div></div></div><div class="col-md-4"><div class="stat-card border-orange h-100"><div class="stat-title">Jam Dibayar</div><div class="stat-number" id="bulkSummaryHours">0</div></div></div><div class="col-md-4"><div class="stat-card border-green h-100"><div class="stat-title">Estimasi Upah</div><div class="stat-number" style="font-size:22px" id="bulkSummaryAmount">Rp 0</div></div></div></div><div class="alert alert-warning mt-3 mb-0"><small>Tanggal yang sudah masuk payroll berstatus dibayar atau dikunci akan ditolak. Payroll draft harus di-generate ulang setelah tarif berubah. Untuk lembur borongan, gunakan tombol edit pada satu tanggal.</small></div></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-nukari"><i class="bi bi-check-lg me-1"></i>Terapkan Tarif</button></div></form></div></div></div>
+<div class="modal fade" id="bulkOvertimeModal" tabindex="-1">
+<div class="modal-dialog modal-lg"><div class="modal-content"><form method="post" id="bulkOvertimeForm">
+    <div class="modal-header"><div><h5 class="modal-title fw-bold">Isi Nilai Lembur</h5><small class="text-muted">Isi tarif atau nominal setelah absensi diimpor.</small></div><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+    <div class="modal-body">
+        <?= csrf_field(); ?><input type="hidden" name="action" value="bulk_overtime_save"><div id="bulkOvertimeIds"></div>
+        <div class="border rounded p-3 bg-light mb-3"><div class="fw-semibold" id="bulkOvertimeEmployee">-</div><div class="small text-muted mt-1" id="bulkOvertimeDates">-</div></div>
+        <div class="row g-3">
+            <div class="col-md-6"><label class="form-label fw-semibold" for="bulkOvertimeMethod">Metode Lembur</label><select class="form-select" name="overtime_method" id="bulkOvertimeMethod"><option value="manual_hourly">Tarif per jam</option><option value="fixed">Nominal total per tanggal</option><option value="hourly">Rumus upah bulanan</option></select></div>
+            <div class="col-md-6" id="bulkRateField"><label class="form-label fw-semibold" for="bulkOvertimeRate">Tarif per Jam (Rp)</label><input class="form-control currency-input" name="overtime_rate" id="bulkOvertimeRate" placeholder="Contoh: 18.000" inputmode="numeric" required></div>
+            <div class="col-md-6" id="bulkAmountField" hidden><label class="form-label fw-semibold" for="bulkOvertimeAmount">Nominal Total per Tanggal (Rp)</label><input class="form-control currency-input" name="overtime_amount" id="bulkOvertimeAmount" placeholder="Contoh: 36.000" inputmode="numeric" disabled><small class="text-muted">Nominal yang sama diterapkan pada setiap tanggal terpilih. Isi 0 hanya jika lembur memang tidak dibayar.</small></div>
+        </div>
+        <div class="row g-3 mt-1"><div class="col-md-6"><div class="stat-card border-blue h-100"><div class="stat-title">Tanggal Dipilih</div><div class="stat-number" id="bulkSummaryDays">0</div></div></div><div class="col-md-6"><div class="stat-card border-orange h-100"><div class="stat-title">Jam Dibayar</div><div class="stat-number" id="bulkSummaryHours">0</div></div></div></div>
+        <div class="alert alert-info mt-3 mb-0" id="bulkOvertimeHelp">Nilai lembur = tarif per jam × jam dibayar. Contoh: 2 jam × Rp18.000 = Rp36.000.</div>
+        <div class="small text-muted mt-2">Pembulatan jam mengikuti aturan yang sudah ada: sisa 40 menit atau lebih dibulatkan naik, di bawah 40 menit dibulatkan turun.</div>
+        <div class="alert alert-warning mt-2 mb-0"><small>Nilai pada tanggal terpilih akan diperbarui. Payroll Draft terkait perlu dihitung ulang; payroll dibayar atau dikunci tetap tidak dapat diubah.</small></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-nukari"><i class="bi bi-check-lg me-1"></i>Simpan Nilai Lembur</button></div>
+</form></div></div></div>
 <?php endif; ?>
 
 <div class="modal fade" id="attendanceModal" tabindex="-1"><div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content"><form method="post" id="attendanceForm"><?= csrf_field(); ?><div class="modal-header"><div><h5 class="modal-title fw-bold" id="attendanceTitle">Tambah Absensi</h5><small class="text-muted">Hari penuh bernilai 1; setengah hari pagi/siang bernilai 0,5. Lembur tidak mengubah nilai hari.</small></div><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><input type="hidden" name="action" value="save"><input type="hidden" name="id" id="attendanceId"><input type="hidden" name="return_from" value="<?= htmlspecialchars($filter_from); ?>"><input type="hidden" name="return_to" value="<?= htmlspecialchars($filter_to); ?>"><input type="hidden" name="return_q" value="<?= htmlspecialchars($search); ?>"><input type="hidden" name="return_review" value="<?= $reviewOnly ? 'pending' : ''; ?>"><div class="row g-3">
 <div class="col-md-7"><label class="form-label fw-semibold">Karyawan</label><select class="form-select" name="employee_id" id="attendanceEmployee" required><option value="">Pilih karyawan</option><?php foreach($employees as $employee): ?><option value="<?= (int)$employee['id']; ?>"><?= htmlspecialchars($employee['full_name'].' · '.($employee['employee_code']?:'-').' · '.($employee['department']?:'-')); ?></option><?php endforeach; ?></select></div><div class="col-md-5"><label class="form-label fw-semibold">Tanggal</label><input class="form-control" type="date" name="attendance_date" id="attendanceDate" required></div>
 <div class="col-6"><label class="form-label fw-semibold">Jam Datang</label><input class="form-control" type="time" name="check_in" id="check_in"></div><div class="col-6"><label class="form-label fw-semibold">Jam Pulang</label><input class="form-control" type="time" name="check_out" id="check_out"></div>
-<div class="col-md-4"><label class="form-label fw-semibold">Metode Lembur</label><select class="form-select" name="overtime_method" id="overtime_method"><option value="hourly">Tarif per jam</option><option value="fixed">Borongan</option></select></div><div class="col-md-4"><label class="form-label fw-semibold">Tarif per Jam</label><input class="form-control currency-input" name="overtime_rate" id="overtime_rate" value="0"></div><div class="col-md-4"><label class="form-label fw-semibold">Nominal Borongan</label><input class="form-control currency-input" name="overtime_amount" id="overtime_amount" value="0"></div>
+<div class="col-md-4"><label class="form-label fw-semibold" for="overtime_method">Metode Lembur</label><select class="form-select" name="overtime_method" id="overtime_method"><option value="pending">Belum diisi — isi nanti</option><option value="manual_hourly">Tarif per jam</option><option value="fixed">Nominal total</option><option value="hourly">Rumus upah bulanan / tarif lama</option></select></div>
+<div class="col-md-4" id="attendanceRateField" hidden><label class="form-label fw-semibold" for="overtime_rate">Tarif per Jam (Rp)</label><input class="form-control currency-input" name="overtime_rate" id="overtime_rate" value="0" disabled></div>
+<div class="col-md-4" id="attendanceAmountField" hidden><label class="form-label fw-semibold" for="overtime_amount">Nominal Total (Rp)</label><input class="form-control currency-input" name="overtime_amount" id="overtime_amount" value="0" disabled><small class="text-muted">Isi 0 hanya jika lembur memang tidak dibayar.</small></div>
+<div class="col-12 small text-muted" id="attendanceOvertimeHelp"></div>
 <div class="col-md-5"><label class="form-label fw-semibold">Status</label><select class="form-select" name="status" id="attendanceStatus"><option value="present">Hadir (keterlambatan dihitung otomatis)</option><option value="permission">Izin</option><option value="sick">Sakit</option><option value="absent">Alpha</option></select></div><div class="col-md-7"><label class="form-label fw-semibold">Catatan</label><input class="form-control" name="notes" id="attendanceNotes" maxlength="500"></div></div><div class="alert alert-info mt-3 mb-0"><small>Tarif/metode tersimpan pada absensi ini sehingga perubahan tarif berikutnya tidak mengubah histori. Mengedit hasil fingerprint akan mengubah sumber menjadi <strong>manual_edit</strong>.</small></div></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-nukari"><i class="bi bi-save me-1"></i>Simpan Absensi</button></div></form></div></div></div>
 
 <div class="modal fade" id="attendanceReviewModal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><form method="post"><div class="modal-header"><div><h5 class="modal-title fw-bold">Konfirmasi Review Absensi</h5><small class="text-muted" id="attendanceReviewIdentity">-</small></div><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><?= csrf_field(); ?><input type="hidden" name="action" value="confirm_review"><input type="hidden" name="id" id="attendanceReviewId"><input type="hidden" name="return_from" value="<?= htmlspecialchars($filter_from); ?>"><input type="hidden" name="return_to" value="<?= htmlspecialchars($filter_to); ?>"><input type="hidden" name="return_q" value="<?= htmlspecialchars($search); ?>"><input type="hidden" name="return_review" value="<?= $reviewOnly ? 'pending' : ''; ?>"><div class="alert alert-warning"><strong>Alasan ditandai:</strong> <span id="attendanceReviewReason">-</span><br><small>Konfirmasi hanya menandai bahwa data sudah diperiksa; jam dan nilai kehadiran tidak diubah.</small></div><label class="form-label fw-semibold">Hasil pemeriksaan</label><textarea class="form-control" name="review_note" id="attendanceReviewNote" rows="3" minlength="5" maxlength="500" required placeholder="Contoh: Jam dikonfirmasi dari catatan supervisor; tetap dihitung sesuai data."></textarea></div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Batal</button><button class="btn btn-success"><i class="bi bi-check2-circle me-1"></i>Konfirmasi Sudah Direview</button></div></form></div></div></div>
 <script>
 const attendanceFields=['check_in','check_out'];
 function timeShort(v){return v&&v!=='00:00:00'?String(v).slice(0,5):''}
-function newAttendance(){document.getElementById('attendanceForm').reset();document.getElementById('attendanceId').value='';document.getElementById('attendanceDate').value=<?= json_encode($filter_to); ?>;document.getElementById('attendanceTitle').textContent='Tambah Absensi';document.getElementById('attendanceEmployee').disabled=false}
-function editAttendance(button){const r=JSON.parse(button.dataset.record);document.getElementById('attendanceForm').reset();document.getElementById('attendanceTitle').textContent='Edit Absensi · '+r.full_name;document.getElementById('attendanceId').value=r.id;document.getElementById('attendanceEmployee').value=r.employee_id;document.getElementById('attendanceEmployee').disabled=false;document.getElementById('attendanceDate').value=r.attendance_date;attendanceFields.forEach(f=>document.getElementById(f).value=timeShort(r[f]));document.getElementById('overtime_method').value=r.overtime_method||'hourly';document.getElementById('overtime_rate').value=Math.round(Number(r.overtime_rate||0));document.getElementById('overtime_amount').value=Math.round(Number(r.overtime_amount||0));document.getElementById('attendanceStatus').value=['permission','sick','absent'].includes(r.status)?r.status:'present';document.getElementById('attendanceNotes').value=r.notes||''}
+function newAttendance(){document.getElementById('attendanceForm').reset();document.getElementById('attendanceId').value='';document.getElementById('attendanceDate').value=<?= json_encode($filter_to); ?>;document.getElementById('attendanceTitle').textContent='Tambah Absensi';document.getElementById('attendanceEmployee').disabled=false;updateAttendanceOvertimeFields()}
+function editAttendance(button){const r=JSON.parse(button.dataset.record);document.getElementById('attendanceForm').reset();document.getElementById('attendanceTitle').textContent='Edit Absensi · '+r.full_name;document.getElementById('attendanceId').value=r.id;document.getElementById('attendanceEmployee').value=r.employee_id;document.getElementById('attendanceEmployee').disabled=false;document.getElementById('attendanceDate').value=r.attendance_date;attendanceFields.forEach(f=>document.getElementById(f).value=timeShort(r[f]));document.getElementById('overtime_method').value=r.overtime_method||'hourly';document.getElementById('overtime_rate').value=Math.round(Number(r.overtime_rate||0));document.getElementById('overtime_amount').value=Math.round(Number(r.overtime_amount||0));document.getElementById('attendanceStatus').value=['permission','sick','absent'].includes(r.status)?r.status:'present';document.getElementById('attendanceNotes').value=r.notes||'';updateAttendanceOvertimeFields()}
 function confirmAttendanceReview(button){document.getElementById('attendanceReviewId').value=button.dataset.id;document.getElementById('attendanceReviewIdentity').textContent=button.dataset.name+' · '+button.dataset.date;document.getElementById('attendanceReviewReason').textContent=button.dataset.reason;document.getElementById('attendanceReviewNote').value=''}
+function updateAttendanceOvertimeFields(){
+    const method=document.getElementById('overtime_method').value;
+    const legacy=method==='hourly'&&(!overtimeEffectiveDate||document.getElementById('attendanceDate').value<overtimeEffectiveDate);
+    const rateEnabled=method==='manual_hourly'||legacy;
+    document.getElementById('attendanceRateField').hidden=!rateEnabled;
+    document.getElementById('overtime_rate').disabled=!rateEnabled;
+    document.getElementById('overtime_rate').required=rateEnabled;
+    document.getElementById('attendanceAmountField').hidden=method!=='fixed';
+    document.getElementById('overtime_amount').disabled=method!=='fixed';
+    document.getElementById('overtime_amount').required=method==='fixed';
+    document.getElementById('attendanceOvertimeHelp').textContent={
+        pending:'Absensi tetap disimpan. Nilai lembur perlu diisi sebelum payroll diproses.',
+        manual_hourly:'Tarif × jam dibayar, tanpa pengali. Sisa 40 menit atau lebih dibulatkan naik; di bawah 40 menit dibulatkan turun.',
+        fixed:'Nominal total lembur untuk tanggal ini.',
+        hourly:legacy?'Tarif lama per jam untuk tanggal sebelum rumus bulanan berlaku.':'Tarif otomatis dari upah bulanan acuan ÷ 173, lalu pengali 1,5× / 2×.'
+    }[method];
+}
+const overtimeEffectiveDate=<?= json_encode(attendance_overtime_formula_effective_date($pdo)); ?>;
+document.getElementById('overtime_method').addEventListener('change',updateAttendanceOvertimeFields);
+document.getElementById('attendanceDate').addEventListener('change',updateAttendanceOvertimeFields);
+updateAttendanceOvertimeFields();
+function updateBulkOvertimeFields(){
+    const method=document.getElementById('bulkOvertimeMethod').value;
+    document.getElementById('bulkRateField').hidden=method!=='manual_hourly';
+    document.getElementById('bulkOvertimeRate').disabled=method!=='manual_hourly';
+    document.getElementById('bulkOvertimeRate').required=method==='manual_hourly';
+    document.getElementById('bulkAmountField').hidden=method!=='fixed';
+    document.getElementById('bulkOvertimeAmount').disabled=method!=='fixed';
+    document.getElementById('bulkOvertimeAmount').required=method==='fixed';
+    document.getElementById('bulkOvertimeHelp').textContent={
+        manual_hourly:'Nilai lembur = tarif per jam × jam dibayar. Contoh: 2 jam × Rp18.000 = Rp36.000.',
+        fixed:'Nominal yang Anda isi diterapkan pada setiap tanggal terpilih, bukan dibagi ke semua tanggal.',
+        hourly:'Gunakan upah bulanan acuan ÷ 173 dan pengali 1,5× / 2×. Hanya berlaku pada/setelah tanggal efektif rumus bulanan.'
+    }[method];
+}
+document.getElementById('bulkOvertimeMethod')?.addEventListener('change',updateBulkOvertimeFields);
+if(document.getElementById('bulkOvertimeMethod')) updateBulkOvertimeFields();
 const overtimeCheckboxes=Array.from(document.querySelectorAll('.overtime-checkbox'));
 const bulkOvertimeButton=document.getElementById('bulkOvertimeButton');
 function selectedOvertimeRows(){return overtimeCheckboxes.filter(checkbox=>checkbox.checked)}
 function payableOvertimeHours(minutes){const whole=Math.floor(minutes/60);return whole+(minutes%60>=40?1:0)}
-function currencyNumber(value){return Number(String(value||'').replace(/[^0-9]/g,''))||0}
-function formatRupiah(value){return 'Rp '+Math.round(value).toLocaleString('id-ID')}
 function updateBulkOvertimeSummary(){
     const selected=selectedOvertimeRows();
     const countElement=document.getElementById('bulkOvertimeCount');
     if(countElement) countElement.textContent=selected.length;
     if(bulkOvertimeButton) bulkOvertimeButton.disabled=selected.length===0;
     const hours=selected.reduce((total,checkbox)=>total+payableOvertimeHours(Number(checkbox.dataset.minutes||0)),0);
-    const rate=currencyNumber(document.getElementById('bulkOvertimeRate')?.value);
     const days=document.getElementById('bulkSummaryDays');
     const hoursElement=document.getElementById('bulkSummaryHours');
-    const amount=document.getElementById('bulkSummaryAmount');
     if(days) days.textContent=selected.length;
     if(hoursElement) hoursElement.textContent=hours+' jam';
-    if(amount) amount.textContent=formatRupiah(hours*rate);
 }
 overtimeCheckboxes.forEach(checkbox=>checkbox.addEventListener('change',function(){
     if(this.checked){
@@ -667,12 +751,10 @@ document.getElementById('bulkOvertimeModal')?.addEventListener('show.bs.modal',f
     document.getElementById('bulkOvertimeIds').innerHTML=selected.map(checkbox=>'<input type="hidden" name="attendance_ids[]" value="'+checkbox.value+'">').join('');
     updateBulkOvertimeSummary();
 });
-document.getElementById('bulkOvertimeRate')?.addEventListener('input',updateBulkOvertimeSummary);
 document.getElementById('bulkOvertimeForm')?.addEventListener('submit',function(event){
     const selected=selectedOvertimeRows();
-    const rate=currencyNumber(document.getElementById('bulkOvertimeRate').value);
-    if(!selected.length||rate<=0){event.preventDefault();window.alert('Pilih tanggal lembur dan isi tarif per jam lebih dari nol.');return}
-    if(!window.confirm('Terapkan tarif '+formatRupiah(rate)+' per jam ke '+selected.length+' tanggal lembur?')) event.preventDefault();
+    if(!selected.length){event.preventDefault();window.alert('Pilih minimal satu tanggal lembur.');return}
+    if(!window.confirm('Simpan nilai lembur untuk '+selected.length+' tanggal terpilih? Nilai sebelumnya akan diperbarui.')) event.preventDefault();
 });
 </script>
 

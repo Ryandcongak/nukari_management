@@ -877,7 +877,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <td><?= detail_minutes($attendance['early_leave_minutes']); ?></td>
                                 <td><?= detail_minutes($attendance['work_minutes']); ?></td>
                                 <td><?= detail_minutes($attendance['overtime_minutes'] ?? 0); ?></td>
-                                <td><?= detail_money($attendance['overtime_amount'] ?? 0); ?><div class="small text-muted"><?= ($attendance['overtime_method'] ?? 'hourly') === 'fixed' ? 'Borongan' : 'Per jam'; ?></div></td>
+                                <td><?php if (attendance_overtime_is_pending($attendance)): ?><span class="badge bg-warning text-dark">Belum diisi</span><?php else: ?><?= detail_money($attendance['overtime_amount'] ?? 0); ?><div class="small text-muted"><?= ($attendance['overtime_method'] ?? '') === 'pending' ? '-' : htmlspecialchars(attendance_overtime_method_label($attendance['overtime_method'] ?? 'hourly')); ?></div><?php endif; ?></td>
                                 <td><strong><?= detail_day_number($attendance['attendance_day_value'] ?? 0); ?> hari</strong><div class="small <?= !empty($dayClass['needs_review']) ? 'text-danger fw-semibold' : 'text-muted'; ?>"><?= htmlspecialchars($dayClass['label']); ?></div></td>
                                 <td>
                                     <?php if (!empty($dayClass['needs_review'])): ?>

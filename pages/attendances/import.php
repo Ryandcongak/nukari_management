@@ -2,7 +2,7 @@
 require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../vendor/autoload.php';
 require_once __DIR__ . '/helpers.php';
-require_once __DIR__ . '/../../includes/payroll_freshness_helper.php';
+require_once __DIR__ . '/../../includes/attendance_import_helper.php';
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
@@ -193,90 +193,6 @@ function horizontal_employee_header(array $row): ?array
         : null;
 }
 
-function attendance_import_defaults(PDO $pdo): array
-{
-    $setting = $pdo->query("SELECT * FROM payroll_settings ORDER BY id ASC LIMIT 1")->fetch(PDO::FETCH_ASSOC) ?: [];
-    return [
-        'overtime_method' => in_array(($setting['default_overtime_method'] ?? 'hourly'), ['hourly', 'fixed'], true) ? $setting['default_overtime_method'] : 'hourly',
-        'overtime_rate' => (float)($setting['default_overtime_rate'] ?? 0),
-        'overtime_amount' => (float)($setting['default_overtime_fixed_amount'] ?? 0),
-    ];
-}
-
-function attendance_import_assert_payroll_editable(PDO $pdo, int $employeeId, string $date): void
-{
-    payroll_assert_attendance_editable($pdo, $employeeId, $date, 'diimpor ulang');
-}
-
-function save_simple_import(PDO $pdo, int $employeeId, string $date, array $scanTimes, array $defaults, int &$imported, int &$updated, int &$skipped, array &$manualConflicts): void
-{
-    attendance_import_assert_payroll_editable($pdo, $employeeId, $date);
-    sort($scanTimes);
-    $checkIn = $scanTimes[0] ?? null;
-    $checkOut = count($scanTimes) >= 2 ? $scanTimes[count($scanTimes) - 1] : null;
-    $calculated = attendance_simple_calculate([
-        'attendance_date' => $date,
-        'check_in' => $checkIn,
-        'check_out' => $checkOut,
-        'overtime_method' => $defaults['overtime_method'],
-        'overtime_rate' => $defaults['overtime_rate'],
-        'overtime_amount' => $defaults['overtime_amount'],
-    ]);
-    $params = [
-        ':employee_id' => $employeeId, ':attendance_date' => $date,
-        ':morning_in' => $calculated['morning_in'], ':afternoon_out' => $calculated['afternoon_out'],
-        ':check_in' => $calculated['check_in'], ':check_out' => $calculated['check_out'],
-        ':late_minutes' => $calculated['late_minutes'], ':early_leave_minutes' => $calculated['early_leave_minutes'],
-        ':work_minutes' => $calculated['work_minutes'], ':overtime_minutes' => $calculated['overtime_minutes'],
-        ':overtime_method' => $calculated['overtime_method'], ':overtime_rate' => $calculated['overtime_rate'],
-        ':overtime_amount' => $calculated['overtime_amount'], ':status' => $calculated['status'],
-        ':attendance_type' => $calculated['attendance_type'], ':attendance_day_value' => $calculated['attendance_day_value'],
-        ':raw_scan_times' => json_encode($scanTimes),
-    ];
-    $check = $pdo->prepare("SELECT a.id,a.check_in,a.check_out,a.status,a.source,a.overtime_method,a.overtime_rate,a.overtime_amount,a.reviewed_at,a.reviewed_by,a.review_note,e.full_name FROM attendances a JOIN employees e ON e.id=a.employee_id WHERE a.employee_id=:employee_id AND a.attendance_date=:attendance_date LIMIT 1 FOR UPDATE");
-    $check->execute([':employee_id' => $employeeId, ':attendance_date' => $date]);
-    $existing = $check->fetch(PDO::FETCH_ASSOC);
-    if ($existing) {
-        if (($existing['source'] ?? '') !== 'fingerprint') {
-            $skipped++;
-            $manualConflicts[] = [
-                'employee_id' => $employeeId,
-                'full_name' => $existing['full_name'] ?? ('ID ' . $employeeId),
-                'attendance_date' => $date,
-                'source' => $existing['source'] ?? 'manual',
-            ];
-            return;
-        }
-        // Import ulang boleh memperbarui scan, tetapi tidak mengganti histori tarif.
-        $historical = attendance_simple_calculate([
-            'attendance_date' => $date,
-            'check_in' => $checkIn, 'check_out' => $checkOut,
-            'overtime_method' => $existing['overtime_method'],
-            'overtime_rate' => $existing['overtime_rate'],
-            'overtime_amount' => $existing['overtime_amount'],
-        ]);
-        $params[':overtime_method'] = $historical['overtime_method'];
-        $params[':overtime_rate'] = $historical['overtime_rate'];
-        $params[':overtime_amount'] = $historical['overtime_amount'];
-        $sameReviewInputs = ($existing['check_in'] ?? null) === $calculated['check_in']
-            && ($existing['check_out'] ?? null) === $calculated['check_out']
-            && ($existing['status'] ?? null) === $calculated['status'];
-        $params[':reviewed_at'] = $sameReviewInputs ? ($existing['reviewed_at'] ?? null) : null;
-        $params[':reviewed_by'] = $sameReviewInputs ? ($existing['reviewed_by'] ?? null) : null;
-        $params[':review_note'] = $sameReviewInputs ? ($existing['review_note'] ?? null) : null;
-        $params[':id'] = $existing['id'];
-        // employee_id dan attendance_date hanya dipakai untuk pencarian/INSERT.
-        // PDO native prepare menolak parameter tambahan pada query UPDATE.
-        unset($params[':employee_id'], $params[':attendance_date']);
-        $stmt = $pdo->prepare("UPDATE attendances SET morning_in=:morning_in,morning_out=NULL,afternoon_in=NULL,afternoon_out=:afternoon_out,overtime_in=NULL,overtime_out=NULL,check_in=:check_in,check_out=:check_out,late_minutes=:late_minutes,early_leave_minutes=:early_leave_minutes,work_minutes=:work_minutes,overtime_minutes=:overtime_minutes,overtime_method=:overtime_method,overtime_rate=:overtime_rate,overtime_amount=:overtime_amount,raw_scan_times=:raw_scan_times,status=:status,attendance_type=:attendance_type,attendance_day_value=:attendance_day_value,notes='Imported from horizontal fingerprint report',source='fingerprint',reviewed_at=:reviewed_at,reviewed_by=:reviewed_by,review_note=:review_note,updated_at=NOW() WHERE id=:id");
-        $stmt->execute($params); $updated++;
-    } else {
-        $stmt = $pdo->prepare("INSERT INTO attendances (employee_id,attendance_date,morning_in,afternoon_out,check_in,check_out,late_minutes,early_leave_minutes,work_minutes,overtime_minutes,overtime_method,overtime_rate,overtime_amount,raw_scan_times,status,attendance_type,attendance_day_value,notes,source) VALUES (:employee_id,:attendance_date,:morning_in,:afternoon_out,:check_in,:check_out,:late_minutes,:early_leave_minutes,:work_minutes,:overtime_minutes,:overtime_method,:overtime_rate,:overtime_amount,:raw_scan_times,:status,:attendance_type,:attendance_day_value,'Imported from horizontal fingerprint report','fingerprint')");
-        $stmt->execute($params); $imported++;
-    }
-    payroll_mark_attendance_changed($pdo, $employeeId, $date, 'Absensi fingerprint diimpor ulang; payroll perlu dihitung ulang.');
-}
-
 function import_horizontal_report(PDO $pdo, array $rows, int &$imported, int &$updated, int &$skipped, array &$notFoundEmployees, array &$manualConflicts): bool
 {
     $period = horizontal_report_period($rows);
@@ -444,7 +360,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         throw new RuntimeException('Tidak ada data absensi yang terbaca dari file.');
                     } else {
                         $pdo->commit();
-                        $success = "Import selesai. Data baru: {$imported}, data diperbarui: {$updated}, dilewati: {$skipped}. Payroll Draft terkait ditandai perlu dihitung ulang.";
+                        $success = "Import selesai. Data baru: {$imported}, data diperbarui: {$updated}, dilewati: {$skipped}. Isi nilai lembur baru melalui Data Absensi → Isi Nilai Lembur sebelum memproses payroll. Payroll Draft terkait ditandai perlu dihitung ulang.";
                     }
                 } catch (Throwable $e) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
@@ -524,7 +440,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             <?= csrf_field(); ?>
 
             <div class="alert alert-info rounded-3">
-                Sistem menggabungkan seluruh scan pada satu tanggal. Scan pertama menjadi <strong>jam datang</strong>, scan terakhir menjadi <strong>jam pulang</strong>. Semua hari memakai nilai standar 8 jam; setengah hari ditentukan dari rentang scan pagi/siang. Hari dengan satu scan tetap diimpor untuk diperiksa manual.
+                Impor menyimpan absensi terlebih dahulu; nilai lembur baru diisi setelah impor melalui <strong>Data Absensi → Isi Nilai Lembur</strong>. Upah bulanan acuan tidak wajib untuk impor.<br>Sistem menggabungkan seluruh scan pada satu tanggal. Scan pertama menjadi <strong>jam datang</strong>, scan terakhir menjadi <strong>jam pulang</strong>. Semua hari memakai nilai standar 8 jam; setengah hari ditentukan dari rentang scan pagi/siang. Hari dengan satu scan tetap diimpor untuk diperiksa manual.
             </div>
 
             <div class="alert alert-warning rounded-3">

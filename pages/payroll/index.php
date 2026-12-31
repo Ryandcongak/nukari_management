@@ -25,11 +25,6 @@ $statusFilter = $_GET['status'] ?? '';
 $bpjsHealthPercent = (float)($_GET['bpjs_health_percent'] ?? $_POST['bpjs_health_percent'] ?? 0);
 $bpjsEmploymentPercent = (float)($_GET['bpjs_employment_percent'] ?? $_POST['bpjs_employment_percent'] ?? 0);
 $taxPercent = (float)($_GET['tax_percent'] ?? $_POST['tax_percent'] ?? 0);
-$overtimeMultiplier = (float)($_GET['overtime_multiplier'] ?? $_POST['overtime_multiplier'] ?? 1.5);
-
-if ($overtimeMultiplier <= 0) {
-    $overtimeMultiplier = 1.5;
-}
 
 function count_work_days($startDate, $endDate)
 {
@@ -229,7 +224,7 @@ function get_leave_totals($pdo, $employeeId, $periodStart, $periodEnd)
     ];
 }
 
-function calculate_employee_payroll($pdo, $employee, $month, $periodStart, $periodEnd, $totalWorkDays, $bpjsHealthPercent, $bpjsEmploymentPercent, $taxPercent, $overtimeMultiplier)
+function calculate_employee_payroll($pdo, $employee, $month, $periodStart, $periodEnd, $totalWorkDays, $bpjsHealthPercent, $bpjsEmploymentPercent, $taxPercent)
 {
     $attendanceStmt = $pdo->prepare("
         SELECT attendance_date, status, check_in, check_out,
@@ -256,6 +251,7 @@ function calculate_employee_payroll($pdo, $employee, $month, $periodStart, $peri
     $recordedOvertimeAmount = 0.0;
 
     foreach ($attendanceStmt->fetchAll(PDO::FETCH_ASSOC) as $attendanceRow) {
+        attendance_assert_overtime_complete($attendanceRow, $employee['full_name']);
         $status = $attendanceRow['status'] ?? 'present';
         if ($status === 'absent') {
             $recordedAbsent++;
@@ -461,19 +457,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'gener
         $locked = 0;
 
         foreach ($employeesToGenerate as $employee) {
-            $calc = calculate_employee_payroll(
-                $pdo,
-                $employee,
-                $month,
-                $periodStart,
-                $periodEnd,
-                $totalWorkDays,
-                $bpjsHealthPercent,
-                $bpjsEmploymentPercent,
-                $taxPercent,
-                $overtimeMultiplier
-            );
-
             $checkStmt = $pdo->prepare("
                 SELECT id, status, is_locked
                 FROM payrolls
@@ -488,6 +471,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'gener
             ]);
 
             $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($existing && ($existing['status'] === 'paid' || !empty($existing['is_locked']))) {
+                $locked++;
+                continue;
+            }
+
+            $calc = calculate_employee_payroll(
+                $pdo,
+                $employee,
+                $month,
+                $periodStart,
+                $periodEnd,
+                $totalWorkDays,
+                $bpjsHealthPercent,
+                $bpjsEmploymentPercent,
+                $taxPercent
+            );
 
             $notes = 'Generated from attendance period ' . $periodStart . ' to ' . $periodEnd;
             $notes .= '. Kehadiran, cuti/izin, dan alpha disimpan sebagai snapshot informasi tanpa potongan otomatis.';
@@ -508,10 +508,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'gener
             }
 
             if ($existing) {
-                if ($existing['status'] === 'paid' || !empty($existing['is_locked'])) {
-                    $locked++;
-                    continue;
-                }
 
                 $update = $pdo->prepare("
                     UPDATE payrolls SET
@@ -859,8 +855,7 @@ $exportQuery = http_build_query([
     'status' => $statusFilter,
     'bpjs_health_percent' => $bpjsHealthPercent,
     'bpjs_employment_percent' => $bpjsEmploymentPercent,
-    'tax_percent' => $taxPercent,
-    'overtime_multiplier' => $overtimeMultiplier
+    'tax_percent' => $taxPercent
 ]);
 
 require_once __DIR__ . '/../../includes/header.php';
@@ -1001,11 +996,6 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <input type="number" step="0.01" name="tax_percent" value="<?= htmlspecialchars($taxPercent); ?>" class="form-control">
             </div>
 
-            <div class="col-md-1">
-                <label class="form-label fw-semibold">Lembur x</label>
-                <input type="number" step="0.01" name="overtime_multiplier" value="<?= htmlspecialchars($overtimeMultiplier); ?>" class="form-control">
-            </div>
-
             <div class="col-md-1 d-grid">
                 <button class="btn btn-nukari">
                     <i class="bi bi-search"></i>
@@ -1049,8 +1039,6 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <input type="hidden" name="bpjs_health_percent" value="<?= htmlspecialchars($bpjsHealthPercent); ?>">
                 <input type="hidden" name="bpjs_employment_percent" value="<?= htmlspecialchars($bpjsEmploymentPercent); ?>">
                 <input type="hidden" name="tax_percent" value="<?= htmlspecialchars($taxPercent); ?>">
-                <input type="hidden" name="overtime_multiplier" value="<?= htmlspecialchars($overtimeMultiplier); ?>">
-
                 <button type="submit" class="btn btn-nukari">
                     <i class="bi bi-calculator me-1"></i> Generate / Recalculate Payroll
                 </button>

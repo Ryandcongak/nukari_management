@@ -32,9 +32,16 @@ $incompleteScanCount = 0;
 $shortIrregularCount = 0;
 $distribution = [];
 $weekdayMismatchCounts = array_fill(1, 7, 0);
+$overtimeEffectiveDate = attendance_overtime_formula_effective_date($pdo);
 
 foreach ($rows as $row) {
-    $computed = attendance_simple_calculate($row);
+    $calculationInput = $row;
+    $calculationInput['overtime_formula'] = ($row['overtime_method'] ?? 'hourly') === 'hourly'
+        && (float)($row['overtime_rate'] ?? 0) > 0
+        && attendance_uses_tiered_overtime_formula($row['attendance_date'] ?? null, $overtimeEffectiveDate)
+            ? 'tiered'
+            : 'legacy';
+    $computed = attendance_simple_calculate($calculationInput);
     $storedValue = (float)($row['attendance_day_value'] ?? 0);
     $storedTotal += $storedValue;
     $computedTotal += (float)$computed['attendance_day_value'];

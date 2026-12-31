@@ -98,6 +98,14 @@ POS mendukung beberapa antrean keranjang sekaligus. Antrean disimpan di browser 
 
 Absensi hasil impor dapat ditambah, dikoreksi, atau dihapus per karyawan dari halaman Absensi. Perubahan manual menghitung ulang keterlambatan, pulang awal, dan total kerja serta dicatat pada activity log. Scan tidak lengkap atau durasi tidak baku di bawah enam jam masuk ke antrean review. Superadmin/Admin dapat mengonfirmasi data tersebut dengan catatan tanpa mengubah nilai kehadiran; perubahan jam atau import ulang dengan data berbeda akan membuka review kembali.
 
+## Impor absensi dan pengisian lembur
+
+Impor baru menyimpan kehadiran dan durasi lembur dahulu, tanpa mewajibkan upah bulanan acuan. Lembur ditandai **Belum diisi** sampai admin menetapkan nilainya.
+
+Di **Data Absensi**, filter periode, centang tanggal untuk satu karyawan, lalu klik **Isi Nilai Lembur**. Pilih **Tarif per jam** (contoh Rp18.000 × 2 jam dibayar = Rp36.000), **Nominal total per tanggal**, atau **Rumus upah bulanan**. Nominal total yang diisi berlaku untuk masing-masing tanggal terpilih. Jam dibayar mengikuti pembulatan lama: sisa 40 menit atau lebih dibulatkan naik, di bawah 40 menit dibulatkan turun. Nominal nol hanya digunakan jika admin memang menetapkan lembur tidak dibayar.
+
+Payroll tidak dapat digenerate atau dibayar jika masih ada lembur berstatus Belum diisi pada periodenya. Setelah nilai lembur berubah, payroll Draft harus dihitung ulang. Payroll Paid/Locked tetap dilindungi. Impor ulang mempertahankan metode dan tarif yang sudah diisi serta tidak menimpa koreksi absensi manual. Status baru menggunakan kolom `overtime_method` yang sudah bertipe `VARCHAR(20)`; perubahan alur ini tidak memerlukan migrasi tambahan.
+
 ## Pemeriksaan setelah perubahan
 
 ```sh
@@ -105,6 +113,7 @@ find . -path './vendor' -prune -o -name '*.php' -type f -print0 | xargs -0 -n1 p
 php scripts/check_code_regressions.php
 php scripts/test_authorization_rules.php
 php scripts/test_attendance_rules.php
+php scripts/test_deferred_overtime.php --db
 /Applications/MAMP/bin/php/php8.2.0/bin/php scripts/test_attendance_review_tracking.php
 /Applications/MAMP/bin/php/php8.2.0/bin/php scripts/test_write_transactions.php
 /Applications/MAMP/bin/php/php8.2.0/bin/php scripts/audit_operational_integrity.php

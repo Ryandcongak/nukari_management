@@ -90,6 +90,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'add')
     $employment_status = clean_input($_POST['employment_status'] ?? 'active');
     $salary_type = clean_input($_POST['salary_type'] ?? 'monthly');
     $salary_amount = normalize_money_input($_POST['salary_amount'] ?? 0);
+    $overtime_monthly_wage = normalize_money_input($_POST['overtime_monthly_wage'] ?? 0);
     $notes = clean_input($_POST['notes'] ?? '');
 
     if ($full_name === '') {
@@ -98,9 +99,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'add')
         try {
             $stmt = $pdo->prepare(" 
                 INSERT INTO employees 
-                (employee_code, fingerprint_id, full_name, gender, birth_date, position, department, phone, address, join_date, employment_status, salary_type, salary_amount, notes)
+                (employee_code, fingerprint_id, full_name, gender, birth_date, position, department, phone, address, join_date, employment_status, salary_type, salary_amount, overtime_monthly_wage, notes)
                 VALUES 
-                (:employee_code, :fingerprint_id, :full_name, :gender, :birth_date, :position, :department, :phone, :address, :join_date, :employment_status, :salary_type, :salary_amount, :notes)
+                (:employee_code, :fingerprint_id, :full_name, :gender, :birth_date, :position, :department, :phone, :address, :join_date, :employment_status, :salary_type, :salary_amount, :overtime_monthly_wage, :notes)
             ");
 
             $stmt->execute([
@@ -117,6 +118,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'add')
                 ':employment_status' => $employment_status,
                 ':salary_type' => in_array($salary_type, ['monthly', 'daily', 'per_attendance']) ? $salary_type : 'monthly',
                 ':salary_amount' => $salary_amount,
+                ':overtime_monthly_wage' => $overtime_monthly_wage > 0 ? $overtime_monthly_wage : null,
                 ':notes' => $notes ?: null
             ]);
 
@@ -148,6 +150,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'edit'
     $employment_status = clean_input($_POST['employment_status'] ?? 'active');
     $salary_type = clean_input($_POST['salary_type'] ?? 'monthly');
     $salary_amount = normalize_money_input($_POST['salary_amount'] ?? 0);
+    $overtime_monthly_wage = normalize_money_input($_POST['overtime_monthly_wage'] ?? 0);
     $notes = clean_input($_POST['notes'] ?? '');
 
     if (!$id) {
@@ -173,6 +176,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'edit'
                     employment_status = :employment_status,
                     salary_type = :salary_type,
                     salary_amount = :salary_amount,
+                    overtime_monthly_wage = :overtime_monthly_wage,
                     notes = :notes,
                     updated_at = NOW()
                 WHERE id = :id
@@ -193,6 +197,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'edit'
                 ':employment_status' => $employment_status,
                 ':salary_type' => in_array($salary_type, ['monthly', 'daily', 'per_attendance']) ? $salary_type : 'monthly',
                 ':salary_amount' => $salary_amount,
+                ':overtime_monthly_wage' => $overtime_monthly_wage > 0 ? $overtime_monthly_wage : null,
                 ':notes' => $notes ?: null,
                 ':id' => $id
             ]);
@@ -710,6 +715,15 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             );
                                         ?>
                                     </div>
+                                    <?php
+                                    $overtimeMonthlyWage = (float)($emp['overtime_monthly_wage'] ?? 0);
+                                    if ($overtimeMonthlyWage <= 0 && ($emp['salary_type'] ?? 'monthly') === 'monthly') {
+                                        $overtimeMonthlyWage = (float)($emp['salary_amount'] ?? 0);
+                                    }
+                                    ?>
+                                    <div class="text-muted small">
+                                        Acuan lembur: <?= $overtimeMonthlyWage > 0 ? employee_money($overtimeMonthlyWage) . '/bulan' : 'belum diisi'; ?>
+                                    </div>
                                 </td>
                                 <td><?= htmlspecialchars($emp['department'] ?? '-'); ?></td>
                                 <td><?= htmlspecialchars($emp['phone'] ?? '-'); ?></td>
@@ -748,6 +762,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         data-employment_status="<?= htmlspecialchars($emp['employment_status'] ?? 'active', ENT_QUOTES); ?>"
                                         data-salary_type="<?= htmlspecialchars($emp['salary_type'] ?? 'monthly', ENT_QUOTES); ?>"
                                         data-salary_amount="<?= htmlspecialchars($emp['salary_amount'] ?? '0', ENT_QUOTES); ?>"
+                                        data-overtime_monthly_wage="<?= htmlspecialchars($emp['overtime_monthly_wage'] ?? '0', ENT_QUOTES); ?>"
                                         data-notes="<?= htmlspecialchars($emp['notes'] ?? '', ENT_QUOTES); ?>">
                                         <i class="bi bi-pencil-square me-1"></i> Edit
                                     </button>
@@ -866,6 +881,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <small class="text-muted">Isi tanpa Rp. Contoh: 3000000 atau 150000.</small>
                         </div>
 
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Upah Bulanan Acuan Lembur</label>
+                            <input type="text" name="overtime_monthly_wage" class="form-control moneyInput" placeholder="Contoh: 3.000.000">
+                            <small class="text-muted">Opsional: hanya untuk metode Rumus upah bulanan. Impor absensi dan tarif per jam tidak memerlukan kolom ini.</small>
+                        </div>
+
                         <div class="col-md-12">
                             <label class="form-label fw-semibold">Alamat</label>
                             <textarea name="address" rows="3" class="form-control"></textarea>
@@ -980,6 +1001,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <input type="text" name="salary_amount" id="edit_salary_amount" class="form-control moneyInput" placeholder="Contoh: 3.000.000">
                         </div>
 
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Upah Bulanan Acuan Lembur</label>
+                            <input type="text" name="overtime_monthly_wage" id="edit_overtime_monthly_wage" class="form-control moneyInput" placeholder="Contoh: 3.000.000">
+                            <small class="text-muted">Opsional untuk Rumus upah bulanan (÷ 173). Bukan tarif per jam. Perubahan tidak mengubah nilai lembur lama.</small>
+                        </div>
+
                         <div class="col-md-12">
                             <label class="form-label fw-semibold">Alamat</label>
                             <textarea name="address" id="edit_address" rows="3" class="form-control"></textarea>
@@ -1037,6 +1064,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             salaryAmount = salaryAmount.split('.')[0];
             salaryAmount = salaryAmount.replace(/[^0-9]/g, '');
             document.getElementById('edit_salary_amount').value = salaryAmount ? new Intl.NumberFormat('id-ID').format(salaryAmount) : '';
+
+            let overtimeMonthlyWage = this.dataset.overtime_monthly_wage || '0';
+            overtimeMonthlyWage = overtimeMonthlyWage.split('.')[0].replace(/[^0-9]/g, '');
+            document.getElementById('edit_overtime_monthly_wage').value = overtimeMonthlyWage ? new Intl.NumberFormat('id-ID').format(overtimeMonthlyWage) : '';
 
             document.getElementById('edit_notes').value = this.dataset.notes || '';
         });
