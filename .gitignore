@@ -4,6 +4,7 @@
 !.env.example
 /backups/
 /*.sql
+!/nukari_management.sql
 /*.sql.gz
 /logs/
 /vendor/
